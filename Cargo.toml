@@ -1,3 +1,11 @@
 [workspace]
 members = ["dkreg", "dkreg-cli"]
 resolver = "3"
+
+# hcs-rs 0.10 and the crates it needs, until they are on crates.io. This file is
+# not part of the published crates.
+[patch.crates-io]
+hcs-rs = { git = "https://github.com/rafawo/hcs-rs", branch = "refresh" }
+virtdisk-rs = { git = "https://github.com/rafawo/virtdisk-rs", branch = "refresh" }
+winerror-rs = { git = "https://github.com/rafawo/winerror-rs", branch = "refresh" }
+winutils-rs = { git = "https://github.com/rafawo/winutils-rs", branch = "refresh" }

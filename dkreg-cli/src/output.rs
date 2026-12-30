@@ -23,6 +23,12 @@ pub fn print(text: fmt::Arguments) -> dkreg::Result<()> {
     Ok(std::io::stdout().write_fmt(text)?)
 }
 
+/// Tells the user what is going on, on standard error.
+pub fn note(text: fmt::Arguments) {
+    // Nothing useful can be done if standard error is closed.
+    let _ = writeln!(std::io::stderr(), "{text}");
+}
+
 /// How long ago something was.
 pub fn ago(time: SystemTime) -> String {
     let seconds = time.elapsed().unwrap_or_default().as_secs();
@@ -76,8 +82,7 @@ impl Progress {
         };
         self.clear(&state);
         let short = &layer.digest().hex()[..12];
-        // Nothing useful can be done if standard error is closed.
-        let _ = writeln!(std::io::stderr(), "{short} {} {message}", human(size));
+        note(format_args!("{short} {} {message}", human(size)));
     }
 
     /// Removes the line that updates itself.

@@ -18,9 +18,10 @@ windows/amd64 10.0.26100.34034
 | Command | What it does |
 | --- | --- |
 | `dkreg pull <image>` | Download an image, or only the layers of it that are missing |
+| `dkreg extract <image>` | Download a Windows image and unpack its layers for containers (Windows only) |
 | `dkreg images` | List the images in the store |
 | `dkreg rm <image>...` | Take images off the list |
-| `dkreg prune` | Delete layers that no image uses; `--max-size 20GB` also removes the least recently used images |
+| `dkreg prune` | Delete layers that no image uses; `--max-size 20GB` also removes the least recently used images, `--extracted` also deletes unpacked layers |
 | `dkreg tags <repository>` | List the tags of a repository |
 | `dkreg manifest <image>` | Print a manifest as the registry sends it |
 | `dkreg catalog <registry>` | List the repositories of a registry |
@@ -42,6 +43,20 @@ By default `pull` looks for the platform of this computer. On Windows it takes t
 
 The store is an [OCI image layout](https://github.com/opencontainers/image-spec/blob/main/image-layout.md) that other programs using the [dkreg library](https://crates.io/crates/dkreg) share. Choose another folder with `--store` or `DKREG_STORE`.
 
+## Unpacking Windows images
+
+On Windows, `extract` also unpacks the layers, ready for the Host Compute Service. It uses [hcs-rs](https://crates.io/crates/hcs-rs) and needs no other tool. Run it as administrator.
+
+```console
+> dkreg extract --delete-downloads mcr.microsoft.com/windows/servercore:ltsc2025
+```
+
+It prints the folder of each layer, base layer first. `--json` adds the `folder` and the `id` that the Host Compute Service knows each layer by.
+
+Each layer is unpacked once, however many images share it, and isn't downloaded again even if its download was deleted. Don't rename the folders, because layers refer to each other by folder name.
+
+The folders are in `layers` inside the store, or where `--layers` or `DKREG_LAYERS` says. To delete the ones that no image uses, run `dkreg rm <image>` and then `dkreg prune --extracted`, once no container uses them.
+
 ## Signing in
 
 Set `DKREG_USER` and `DKREG_PASSWORD`, or `DKREG_TOKEN` for a bearer token. They are sent only to the registry in the command and its token service. `--plain-http` allows a local registry without TLS.
@@ -54,4 +69,4 @@ Licensed under either of [Apache License, Version 2.0](https://github.com/rafawo
 
 ### 0.1.0
 
-First release, with the `pull`, `images`, `rm`, `prune`, `tags`, `manifest` and `catalog` commands.
+First release, with the `pull`, `extract`, `images`, `rm`, `prune`, `tags`, `manifest` and `catalog` commands.

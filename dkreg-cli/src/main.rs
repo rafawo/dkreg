@@ -8,6 +8,8 @@
 
 //! The `dkreg` command.
 
+#[cfg(windows)]
+mod extract;
 mod output;
 mod size;
 
@@ -49,6 +51,29 @@ enum Command {
         /// Print the image and the paths of its layers as JSON
         #[arg(long)]
         json: bool,
+        #[command(flatten)]
+        store: StoreArgs,
+        #[command(flatten)]
+        registry: RegistryArgs,
+    },
+    /// Download a Windows image and unpack its layers for containers. Run as
+    /// administrator
+    #[cfg(windows)]
+    Extract {
+        /// The image, such as mcr.microsoft.com/windows/nanoserver:ltsc2025
+        image: ImageRef,
+        /// Take only this Windows build, such as 26100 for Windows Server 2025
+        /// [default: the newest that isn't newer than this computer's]
+        #[arg(long, value_name = "BUILD")]
+        windows_build: Option<u32>,
+        /// Delete each download once it is unpacked, to save disk space
+        #[arg(long)]
+        delete_downloads: bool,
+        /// Print the image and the folders of its layers as JSON
+        #[arg(long)]
+        json: bool,
+        #[command(flatten)]
+        layers: LayersArgs,
         #[command(flatten)]
         store: StoreArgs,
         #[command(flatten)]
@@ -103,6 +128,14 @@ enum Command {
         /// most this much, such as 20GB
         #[arg(long, value_parser = parse_size)]
         max_size: Option<u64>,
+        /// Also delete unpacked layers that no image uses. Stop the containers
+        /// that use them first, and run as administrator
+        #[cfg(windows)]
+        #[arg(long)]
+        extracted: bool,
+        #[cfg(windows)]
+        #[command(flatten)]
+        layers: LayersArgs,
         #[command(flatten)]
         store: StoreArgs,
     },
@@ -152,6 +185,22 @@ impl StoreArgs {
             Some(folder) => ImageStore::open(folder),
             None => ImageStore::open_default(),
         }
+    }
+}
+
+#[cfg(windows)]
+#[derive(Args)]
+struct LayersArgs {
+    /// The folder of the unpacked layers [default: `layers` in the store]
+    #[arg(long, env = "DKREG_LAYERS", value_name = "FOLDER")]
+    layers: Option<PathBuf>,
+}
+
+#[cfg(windows)]
+impl LayersArgs {
+    fn open(self, store: &ImageStore) -> Result<hcs_rs::layers::LayerStore> {
+        let folder = self.layers.unwrap_or_else(|| store.folder().join("layers"));
+        extract::open(&folder)
     }
 }
 
@@ -241,6 +290,31 @@ fn run(command: Command) -> Result<()> {
                 store.folder().display()
             ))
         }
+        #[cfg(windows)]
+        Command::Extract {
+            image,
+            windows_build,
+            delete_downloads,
+            json,
+            layers,
+            store,
+            registry,
+        } => {
+            let client = registry.client(image.registry())?;
+            let platform = match windows_build {
+                Some(build) => Platform::host().build(build),
+                None => Platform::host(),
+            };
+            let store = store.open()?;
+            let layers = layers.open(&store)?;
+            let extracted =
+                extract::extract(&client, &image, platform, &store, &layers, delete_downloads)?;
+            if json {
+                print_json(&extracted.json()?)
+            } else {
+                extracted.print()
+            }
+        }
         Command::Tags {
             repository,
             json,
@@ -295,11 +369,22 @@ fn run(command: Command) -> Result<()> {
                 )))
             }
         }
-        Command::Prune { max_size, store } => {
+        Command::Prune {
+            max_size,
+            #[cfg(windows)]
+            extracted,
+            #[cfg(windows)]
+            layers,
+            store,
+        } => {
             let store = store.open()?;
             let pruned = store.prune_to(max_size.unwrap_or(u64::MAX))?;
             for image in &pruned.images {
                 print(format_args!("removed {image}\n"))?;
+            }
+            #[cfg(windows)]
+            if extracted {
+                extract::prune(&store, &layers.open(&store)?)?;
             }
             print(format_args!("freed {}\n", human(pruned.freed)))
         }
