@@ -12,4 +12,4 @@ First release.
 
 ## dkreg-cli 0.1.0
 
-First release, with the `pull`, `images`, `rm`, `prune`, `tags`, `manifest` and `catalog` commands.
+First release, with the `pull`, `extract`, `images`, `rm`, `prune`, `tags`, `manifest` and `catalog` commands.

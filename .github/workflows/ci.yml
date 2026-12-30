@@ -22,6 +22,16 @@ jobs:
       - run: cargo test
       - name: Test against the real registries
         run: cargo test -p dkreg --test mcr -- --ignored
+      - name: Unpack a real image
+        if: runner.os == 'Windows'
+        run: cargo test -p dkreg-cli --test extract -- --ignored --nocapture
+      - name: Unpack Server Core
+        if: runner.os == 'Windows'
+        run: |
+          Get-PSDrive -PSProvider FileSystem
+          cargo test -p dkreg-cli --release --test extract -- --ignored --nocapture
+        env:
+          DKREG_TEST_IMAGE: windows/servercore:ltsc2025
       - run: cargo test -p dkreg --no-default-features
       - run: cargo test -p dkreg --no-default-features --features oci-client,rustls
       - run: cargo test -p dkreg-cli --no-default-features --features rustls
@@ -48,7 +58,8 @@ jobs:
             echo "oci-client types appear in the public documentation" >&2
             exit 1
           fi
-      - run: cargo package --workspace
+      # The whole workspace once hcs-rs 0.10 is on crates.io.
+      - run: cargo package -p dkreg
 
   msrv:
     name: MSRV (1.85)

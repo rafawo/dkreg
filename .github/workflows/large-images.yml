@@ -21,3 +21,6 @@ jobs:
       - run: cargo test --release -p dkreg --test large -- --ignored --nocapture
         env:
           DKREG_TEST_IMAGE: ${{ inputs.image }}
+      - run: cargo test --release -p dkreg-cli --test extract -- --ignored --nocapture
+        env:
+          DKREG_TEST_IMAGE: ${{ inputs.image || 'windows/servercore:ltsc2025' }}
