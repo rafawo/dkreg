@@ -9,6 +9,9 @@
 //! A small registry on a local port, and a second server that plays the
 //! storage host that real registries redirect downloads to.
 
+// Each test program uses a different part of it.
+#![allow(dead_code)]
+
 use std::{
     collections::HashMap,
     io::{BufRead, BufReader, Write},

@@ -9,25 +9,26 @@
 //! Blocking client for container registries, with first-class support for
 //! Windows images.
 //!
-//! dkreg resolves an image name to the image for one platform, picks the right
-//! Windows version, and reads its layers, checking every byte against the
-//! digests in the manifest. It works with Docker Hub, the Microsoft Container
-//! Registry and any other registry that follows the OCI distribution
-//! specification.
+//! dkreg downloads images into a folder in which every layer exists only once,
+//! picks the right Windows version, and checks every byte against the digests
+//! in the manifest. It works with Docker Hub, the Microsoft Container Registry
+//! and any other registry that follows the OCI distribution specification.
 //!
 //! ```no_run
 //! # #[cfg(feature = "oci-client")]
 //! # fn main() -> dkreg::Result<()> {
-//! use dkreg::{Client, ImageRef, Platform};
+//! use dkreg::{Client, ImageStore, Platform};
 //!
-//! let client = Client::new()?;
-//! let name: ImageRef = "mcr.microsoft.com/windows/nanoserver:ltsc2025".parse()?;
-//! let image = client.resolve(&name, &Platform::windows_amd64().build(26100))?;
+//! let store = ImageStore::open_default()?;
+//! let name = "mcr.microsoft.com/windows/nanoserver:ltsc2025".parse()?;
+//! let image = Client::new()?
+//!     .pull(&name)
+//!     .platform(Platform::windows_amd64().build(26100))
+//!     .to(&store)?;
 //!
 //! for layer in image.layers() { // base layer first
-//!     let mut tar_gz = client.open_blob(&name, layer.descriptor())?;
+//!     let mut tar_gz = layer.open()?;
 //!     std::io::copy(&mut tar_gz, &mut std::io::sink())?;
-//!     println!("{} is verified", layer.digest());
 //! }
 //! # Ok(())
 //! # }
@@ -35,10 +36,13 @@
 //! # fn main() {}
 //! ```
 //!
+//! To read an image without storing it, use `Client::resolve` and
+//! `Client::open_blob`.
+//!
 //! # Features
 //!
-//! - `oci-client` (default): the `Client`. Without it, only the image name,
-//!   digest, platform and manifest types are built, with no network code.
+//! - `oci-client` (default): the `Client`. Without it, dkreg has no network code,
+//!   and can only read and clean up images that are in an [`ImageStore`].
 //! - `native-tls` (default): TLS from the operating system.
 //! - `rustls`: TLS from rustls, for systems without OpenSSL. Use it with
 //!   `default-features = false`.
@@ -51,11 +55,14 @@ mod error;
 mod manifest;
 mod platform;
 mod reference;
+mod store;
 
 #[cfg(feature = "oci-client")]
 mod backend;
 #[cfg(feature = "oci-client")]
 mod client;
+#[cfg(feature = "oci-client")]
+mod pull;
 
 pub use digest::{Digest, Hasher};
 pub use error::{Error, Result};
@@ -65,6 +72,9 @@ pub use manifest::{
 };
 pub use platform::Platform;
 pub use reference::ImageRef;
+pub use store::{ImageStore, Pruned, StoredImage, StoredLayer};
 
 #[cfg(feature = "oci-client")]
 pub use client::{BlobReader, Client, ClientBuilder, Credentials, FetchedManifest};
+#[cfg(feature = "oci-client")]
+pub use pull::{LayerProgress, Pull};

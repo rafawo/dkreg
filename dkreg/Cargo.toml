@@ -5,7 +5,7 @@ authors = ["rafawo <rafawo1@hotmail.com>"]
 edition = "2024"
 rust-version = "1.85"
 license = "MIT OR Apache-2.0"
-description = "Blocking client for container registries: resolve images, pick the right Windows version, and read verified layers."
+description = "Blocking client for container registries: resolve images, pick the right Windows version, and pull images into a store without duplicate layers."
 repository = "https://github.com/rafawo/dkreg"
 documentation = "https://docs.rs/dkreg"
 readme = "../README.md"
@@ -18,8 +18,8 @@ targets = ["x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc"]
 
 [features]
 default = ["oci-client", "native-tls"]
-## The registry `Client`, on top of the oci-client crate. Without it, dkreg is
-## only the image name, digest, platform and manifest types.
+## The registry `Client`, on top of the oci-client crate. Without it, dkreg has
+## no network code, and only works with images that are already stored.
 oci-client = ["dep:oci-client", "dep:tokio", "dep:futures-util"]
 ## TLS from the operating system: SChannel on Windows, OpenSSL on Linux.
 native-tls = ["oci-client?/native-tls"]
@@ -33,12 +33,21 @@ sha2 = "0.11"
 oci-client = { version = "0.20", default-features = false, optional = true }
 tokio = { version = "1", features = ["rt-multi-thread"], optional = true }
 futures-util = { version = "0.3", default-features = false, optional = true }
+fs4 = "1"
 
 [target.'cfg(windows)'.dependencies]
 windows-version = "0.101"
 
 [[test]]
 name = "registry"
+required-features = ["oci-client"]
+
+[[test]]
+name = "store"
+required-features = ["oci-client"]
+
+[[test]]
+name = "large"
 required-features = ["oci-client"]
 
 [[test]]
@@ -50,4 +59,5 @@ unsafe_code = "forbid"
 missing_docs = "warn"
 
 [dev-dependencies]
+tempfile = "3"
 tokio = { version = "1", features = ["rt"] }

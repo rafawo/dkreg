@@ -15,8 +15,10 @@ use std::{
 };
 
 use crate::{
-    Descriptor, Digest, Error, Hasher, Image, ImageConfig, ImageRef, Manifest, Platform, Result,
+    Descriptor, Digest, Error, Hasher, Image, ImageConfig, ImageRef, ImageStore, Manifest,
+    Platform, Result,
     backend::{Backend, Chunks, Config, OciBackend},
+    pull::download,
     reference::{canonical_registry, is_registry},
 };
 
@@ -199,31 +201,69 @@ impl Client {
     /// The platform is also checked when the name leads straight to one image,
     /// as `windows/nanoserver:ltsc2025-arm64` does.
     pub fn resolve(&self, name: &ImageRef, platform: &Platform) -> Result<Image> {
+        Ok(self.resolve_with(name, platform, None)?.1)
+    }
+
+    /// Resolves an image and also returns its manifest as it was sent. Content
+    /// that is in `store` is taken from there, and the config is added to it.
+    pub(crate) fn resolve_with(
+        &self,
+        name: &ImageRef,
+        platform: &Platform,
+        store: Option<&ImageStore>,
+    ) -> Result<(Vec<u8>, Image)> {
         let mut fetched = self.manifest(name)?;
         let mut index_digest = None;
         if let Manifest::Index(index) = &fetched.manifest {
-            let entry = platform.select(&index.manifests)?;
+            let digest = platform.select(&index.manifests)?.digest;
             index_digest = Some(fetched.digest);
-            fetched = self.manifest(&name.with_digest(entry.digest))?;
+            let stored = match store {
+                Some(store) => store.read_small(&digest)?,
+                None => None,
+            };
+            fetched = match stored {
+                Some(raw) => FetchedManifest {
+                    manifest: Manifest::parse(&raw)?,
+                    digest,
+                    raw,
+                },
+                None => self.manifest(&name.with_digest(digest))?,
+            };
         }
         let Manifest::Image(manifest) = fetched.manifest else {
             return Err(Error::InvalidManifest(
                 "an image index points to another index".into(),
             ));
         };
-        if manifest.config.size > MAX_CONFIG_SIZE {
+        let config = self.config(name, &manifest.config, store)?;
+        if index_digest.is_none() && !platform.matches(&config.platform) {
+            return Err(platform.no_match([&config.platform]));
+        }
+        let image = Image::new(fetched.digest, index_digest, manifest, config)?;
+        Ok((fetched.raw, image))
+    }
+
+    fn config(
+        &self,
+        name: &ImageRef,
+        blob: &Descriptor,
+        store: Option<&ImageStore>,
+    ) -> Result<ImageConfig> {
+        if blob.size > MAX_CONFIG_SIZE {
             return Err(Error::InvalidManifest(
                 "the image config is too large".into(),
             ));
         }
-        let mut config = Vec::new();
-        self.open_blob(name, &manifest.config)?
-            .read_to_end(&mut config)?;
-        let config = ImageConfig::parse(&config)?;
-        if index_digest.is_none() && !platform.matches(&config.platform) {
-            return Err(platform.no_match([&config.platform]));
+        if let Some(store) = store {
+            download(self, name, blob, store, &|_| true)?;
+            // Read it from the registry below if the stored copy is damaged.
+            if let Some(config) = store.read_small(&blob.digest)? {
+                return ImageConfig::parse(&config);
+            }
         }
-        Image::new(fetched.digest, index_digest, manifest, config)
+        let mut config = Vec::new();
+        self.open_blob(name, blob)?.read_to_end(&mut config)?;
+        ImageConfig::parse(&config)
     }
 
     /// Reads a manifest without picking a platform.
@@ -248,6 +288,17 @@ impl Client {
     /// The descriptor's other URLs are tried, without credentials, if the
     /// registry itself doesn't have the content.
     pub fn open_blob(&self, name: &ImageRef, blob: &Descriptor) -> Result<BlobReader> {
+        self.open_blob_at(name, blob, 0, Hasher::new())
+    }
+
+    /// Continues after the first `received` bytes, which `hasher` has seen.
+    pub(crate) fn open_blob_at(
+        &self,
+        name: &ImageRef,
+        blob: &Descriptor,
+        received: u64,
+        hasher: Hasher,
+    ) -> Result<BlobReader> {
         let mut reader = BlobReader {
             client: self.clone(),
             name: name.clone(),
@@ -255,8 +306,8 @@ impl Client {
             chunks: None,
             buffer: Vec::new(),
             consumed: 0,
-            received: 0,
-            hasher: Some(Hasher::new()),
+            received,
+            hasher: Some(hasher),
             wrong: None,
             failures: 0,
         };

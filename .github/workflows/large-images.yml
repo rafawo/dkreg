@@ -1,0 +1,23 @@
+name: Large images
+
+on:
+  schedule:
+    - cron: "17 5 * * 1"
+  workflow_dispatch:
+    inputs:
+      image:
+        description: Repository and tag on mcr.microsoft.com
+        default: windows/servercore:ltsc2025
+
+permissions:
+  contents: read
+
+jobs:
+  pull:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --release --test large -- --ignored --nocapture
+        env:
+          DKREG_TEST_IMAGE: ${{ inputs.image }}
