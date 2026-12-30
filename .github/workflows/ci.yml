@@ -1,0 +1,58 @@
+name: CI
+
+on:
+  push:
+    branches: [main, refresh]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test
+      - name: Test against the real registries
+        run: cargo test --test mcr -- --ignored
+      - run: cargo test --no-default-features
+      - run: cargo test --no-default-features --features oci-client,rustls
+
+  lint:
+    name: Format, clippy and docs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: x86_64-pc-windows-msvc
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo clippy --all-targets --no-default-features -- -D warnings
+      - run: cargo clippy --all-targets --target x86_64-pc-windows-msvc -- -D warnings
+      - run: cargo doc --no-deps
+        env:
+          RUSTDOCFLAGS: -D warnings
+      - name: No oci-client type in the public API
+        run: |
+          if grep -rlE "oci_client|oci_spec" target/doc/dkreg/; then
+            echo "oci-client types appear in the public documentation" >&2
+            exit 1
+          fi
+      - run: cargo package
+
+  msrv:
+    name: MSRV (1.85)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.85
+      - run: cargo test
