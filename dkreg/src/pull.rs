@@ -216,7 +216,9 @@ fn fetch(
     let mut file = File::options()
         .create(true)
         .read(true)
-        .append(true)
+        // Not `append`, which on Windows gives no right to shorten the file.
+        .write(true)
+        .truncate(false)
         .open(&path)?;
     if file.metadata()?.len() > blob.size {
         file.set_len(0)?;
@@ -224,6 +226,7 @@ fn fetch(
     let mut buffer = vec![0; 256 * 1024];
     let mut hasher = Hasher::new();
     let mut size = 0;
+    // Hash what is there, which also moves to the end to continue writing.
     loop {
         let read = file.read(&mut buffer)?;
         if read == 0 {
