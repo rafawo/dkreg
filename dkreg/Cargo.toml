@@ -1,15 +1,53 @@
 [package]
 name = "dkreg"
 version = "0.1.0"
-authors = ["Rafael Alcaraz Mercado <ramerc@microsoft.com>"]
-edition = "2018"
+authors = ["rafawo <rafawo1@hotmail.com>"]
+edition = "2024"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+description = "Blocking client for container registries: resolve images, pick the right Windows version, and read verified layers."
+repository = "https://github.com/rafawo/dkreg"
+documentation = "https://docs.rs/dkreg"
+readme = "../README.md"
+keywords = ["docker", "oci", "registry", "container", "windows"]
+categories = ["api-bindings", "network-programming"]
+include = ["src/**", "tests/**", "LICENSE-MIT", "LICENSE-APACHE"]
+
+[package.metadata.docs.rs]
+targets = ["x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc"]
+
+[features]
+default = ["oci-client", "native-tls"]
+## The registry `Client`, on top of the oci-client crate. Without it, dkreg is
+## only the image name, digest, platform and manifest types.
+oci-client = ["dep:oci-client", "dep:tokio", "dep:futures-util"]
+## TLS from the operating system: SChannel on Windows, OpenSSL on Linux.
+native-tls = ["oci-client?/native-tls"]
+## TLS from rustls, for systems without OpenSSL.
+rustls = ["oci-client?/rustls-tls"]
 
 [dependencies]
-recap = "0.1.1"
-reqwest = "0.10.7"
-serde = { version = "1.0.91", features = ["derive"] }
-serde_json = "1.0.40"
-structopt="0.2.15"
-log = "0.4.6"
-env_logger = "0.6.1"
-futures = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+oci-client = { version = "0.20", default-features = false, optional = true }
+tokio = { version = "1", features = ["rt-multi-thread"], optional = true }
+futures-util = { version = "0.3", default-features = false, optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-version = "0.101"
+
+[[test]]
+name = "registry"
+required-features = ["oci-client"]
+
+[[test]]
+name = "mcr"
+required-features = ["oci-client"]
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt"] }
