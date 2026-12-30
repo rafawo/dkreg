@@ -9,7 +9,9 @@
 //! The client against the real Microsoft Container Registry and Docker Hub. These tests need
 //! the network: `cargo test --test mcr -- --ignored`.
 
-use dkreg::{Client, ImageRef, Platform};
+use std::io::Read;
+
+use dkreg::{Client, ImageRef, ImageStore, Platform};
 
 fn name(text: &str) -> ImageRef {
     format!("mcr.microsoft.com/windows/{text}").parse().unwrap()
@@ -17,14 +19,16 @@ fn name(text: &str) -> ImageRef {
 
 #[test]
 #[ignore = "downloads about 200 MB"]
-fn reads_nanoserver() {
+fn pulls_nanoserver() {
+    let folder = tempfile::tempdir().unwrap();
+    let store = ImageStore::open(folder.path()).unwrap();
     let (client, name) = (Client::new().unwrap(), name("nanoserver:ltsc2025"));
     let platform = Platform::windows_amd64().build(26100);
-    let image = client.resolve(&name, &platform).unwrap();
+    let image = client.pull(&name).platform(platform).to(&store).unwrap();
     for layer in image.layers() {
-        let mut reader = client.open_blob(&name, layer.descriptor()).unwrap();
-        let read = std::io::copy(&mut reader, &mut std::io::sink()).unwrap();
-        assert_eq!(read, layer.descriptor().size);
+        let mut magic = [0; 2];
+        layer.open().unwrap().read_exact(&mut magic).unwrap();
+        assert_eq!(magic, [0x1f, 0x8b], "a gzip file");
     }
 }
 

@@ -97,6 +97,19 @@ pub struct DescriptorPlatform {
     pub variant: Option<String>,
 }
 
+impl DescriptorPlatform {
+    /// Whether an image for this platform replaces one for `other`: everything
+    /// but the revision of the Windows version is the same.
+    pub(crate) fn same_target(&self, other: &Self) -> bool {
+        fn key(p: &DescriptorPlatform) -> (&str, &str, Option<&str>, Option<&str>) {
+            let version = p.os_version.as_deref();
+            let build = version.map(|v| v.match_indices('.').nth(2).map_or(v, |(i, _)| &v[..i]));
+            (&p.os, &p.architecture, p.variant.as_deref(), build)
+        }
+        key(self) == key(other)
+    }
+}
+
 impl fmt::Display for DescriptorPlatform {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}/{}", self.os, self.architecture)?;
@@ -122,6 +135,16 @@ pub struct ImageIndex {
     pub media_type: Option<String>,
     /// One entry per platform.
     pub manifests: Vec<Descriptor>,
+}
+
+impl ImageIndex {
+    pub(crate) fn new(manifests: Vec<Descriptor>) -> Self {
+        Self {
+            schema_version: 2,
+            media_type: Some(media_type::OCI_INDEX.to_owned()),
+            manifests,
+        }
+    }
 }
 
 /// The config and layers of an image for one platform.
@@ -229,7 +252,7 @@ pub struct RootFs {
 /// One layer of an [`Image`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Layer {
-    descriptor: Descriptor,
+    pub(crate) descriptor: Descriptor,
     diff_id: Digest,
     chain_id: Digest,
 }
