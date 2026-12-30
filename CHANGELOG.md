@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.0
+## dkreg 0.1.0
 
 First release.
 
@@ -9,3 +9,7 @@ First release.
 - `Platform` selects a Windows image by build.
 - Anonymous, password and token sign-in, with the token exchange that Docker Hub uses.
 - Docker (schema 2) and OCI manifests and image indexes.
+
+## dkreg-cli 0.1.0
+
+First release, with the `pull`, `images`, `rm`, `prune`, `tags`, `manifest` and `catalog` commands.
