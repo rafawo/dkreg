@@ -1,0 +1,57 @@
+# dkreg-cli
+
+[![crates.io](https://img.shields.io/crates/v/dkreg-cli.svg)](https://crates.io/crates/dkreg-cli)
+[![CI](https://github.com/rafawo/dkreg/actions/workflows/ci.yml/badge.svg)](https://github.com/rafawo/dkreg/actions/workflows/ci.yml)
+
+The `dkreg` command pulls container images without Docker. It picks the right Windows version, checks every byte, resumes interrupted downloads, and keeps each layer only once however many images share it.
+
+```console
+> cargo install dkreg-cli
+
+> dkreg pull mcr.microsoft.com/windows/nanoserver:ltsc2025
+e730369f6f4e 195 MB downloaded
+mcr.microsoft.com/windows/nanoserver:ltsc2025
+windows/amd64 10.0.26100.34034
+195 MB in 1 layer, in C:\Users\me\AppData\Local\dkreg
+```
+
+| Command | What it does |
+| --- | --- |
+| `dkreg pull <image>` | Download an image, or only the layers of it that are missing |
+| `dkreg images` | List the images in the store |
+| `dkreg rm <image>...` | Take images off the list |
+| `dkreg prune` | Delete layers that no image uses; `--max-size 20GB` also removes the least recently used images |
+| `dkreg tags <repository>` | List the tags of a repository |
+| `dkreg manifest <image>` | Print a manifest as the registry sends it |
+| `dkreg catalog <registry>` | List the repositories of a registry |
+
+## Choosing a platform
+
+By default `pull` looks for the platform of this computer. On Windows it takes the newest image that isn't newer than the computer's own build.
+
+```console
+> dkreg pull --windows-build 20348 mcr.microsoft.com/windows/servercore:ltsc2022
+> dkreg pull --platform linux/arm64 ubuntu:24.04
+```
+
+`--windows-build` takes only that build, and also works on Linux and macOS.
+
+## Using the layers
+
+`pull` and `images` print JSON with `--json`, including the path, digest, `diffId` and `chainId` of each layer, base layer first. Layers are stored as the registry sends them, usually as `.tar.gz`.
+
+The store is an [OCI image layout](https://github.com/opencontainers/image-spec/blob/main/image-layout.md) that other programs using the [dkreg library](https://crates.io/crates/dkreg) share. Choose another folder with `--store` or `DKREG_STORE`.
+
+## Signing in
+
+Set `DKREG_USER` and `DKREG_PASSWORD`, or `DKREG_TOKEN` for a bearer token. They are sent only to the registry in the command and its token service. `--plain-http` allows a local registry without TLS.
+
+## License
+
+Licensed under either of [Apache License, Version 2.0](https://github.com/rafawo/dkreg/blob/main/LICENSE-APACHE) or [MIT license](https://github.com/rafawo/dkreg/blob/main/LICENSE-MIT) at your option.
+
+## Changelog
+
+### 0.1.0
+
+First release, with the `pull`, `images`, `rm`, `prune`, `tags`, `manifest` and `catalog` commands.

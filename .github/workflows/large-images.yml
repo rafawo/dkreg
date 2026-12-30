@@ -18,6 +18,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo test --release --test large -- --ignored --nocapture
+      - run: cargo test --release -p dkreg --test large -- --ignored --nocapture
         env:
           DKREG_TEST_IMAGE: ${{ inputs.image }}

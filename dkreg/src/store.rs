@@ -572,6 +572,12 @@ impl<'a> StoredLayer<'a> {
         file.ok_or_else(|| Error::NotFound(format!("layer {} in the store", self.layer.digest())))
     }
 
+    /// Where the layer is, or would be if it is not stored. Don't change the
+    /// file, because other images can share it.
+    pub fn path(&self) -> PathBuf {
+        self.store.blob_path(self.layer.digest())
+    }
+
     /// Whether the layer is in the store.
     pub fn is_stored(&self) -> Result<bool> {
         self.store.has(&self.layer.descriptor)

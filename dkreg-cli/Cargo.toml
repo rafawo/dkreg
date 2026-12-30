@@ -1,0 +1,35 @@
+[package]
+name = "dkreg-cli"
+version = "0.1.0"
+authors = ["rafawo <rafawo1@hotmail.com>"]
+edition = "2024"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+description = "The dkreg command: pull container images without Docker, pick the right Windows version, and share layers between images."
+repository = "https://github.com/rafawo/dkreg"
+readme = "README.md"
+keywords = ["docker", "oci", "registry", "container", "windows"]
+categories = ["command-line-utilities"]
+include = ["src/**", "README.md", "LICENSE-MIT", "LICENSE-APACHE"]
+
+[[bin]]
+name = "dkreg"
+path = "src/main.rs"
+
+[features]
+default = ["native-tls"]
+## TLS from the operating system: SChannel on Windows, OpenSSL on Linux.
+native-tls = ["dkreg/native-tls"]
+## TLS from rustls, for systems without OpenSSL.
+rustls = ["dkreg/rustls"]
+
+[dependencies]
+clap = { version = "4", features = ["derive", "env"] }
+dkreg = { version = "0.1", path = "../dkreg", default-features = false, features = ["oci-client"] }
+serde_json = "1"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints.rust]
+unsafe_code = "forbid"

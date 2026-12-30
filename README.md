@@ -23,6 +23,8 @@ for layer in image.layers() { // base layer first
 }
 ```
 
+The [`dkreg` command](dkreg-cli/README.md) does the same from a terminal: `cargo install dkreg-cli`.
+
 ## API
 
 | Item | What it does |
@@ -73,7 +75,7 @@ dkreg = { version = "0.1", default-features = false, features = ["oci-client", "
 
 ## Tests
 
-`cargo test` runs against a fake registry and needs no network. `cargo test --test mcr -- --ignored` also downloads the nanoserver image, about 200 MB, from the Microsoft Container Registry. `cargo test --release --test large -- --ignored` pulls Server Core, about 2.4 GB, or the image in `DKREG_TEST_IMAGE`.
+`cargo test` runs against a fake registry and needs no network. `cargo test -p dkreg --test mcr -- --ignored` also downloads the nanoserver image, about 200 MB, from the Microsoft Container Registry. `cargo test --release -p dkreg --test large -- --ignored` pulls Server Core, about 2.4 GB, or the image in `DKREG_TEST_IMAGE`.
 
 ## License
 

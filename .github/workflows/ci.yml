@@ -21,9 +21,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test
       - name: Test against the real registries
-        run: cargo test --test mcr -- --ignored
-      - run: cargo test --no-default-features
-      - run: cargo test --no-default-features --features oci-client,rustls
+        run: cargo test -p dkreg --test mcr -- --ignored
+      - run: cargo test -p dkreg --no-default-features
+      - run: cargo test -p dkreg --no-default-features --features oci-client,rustls
+      - run: cargo test -p dkreg-cli --no-default-features --features rustls
 
   lint:
     name: Format, clippy and docs
@@ -36,9 +37,9 @@ jobs:
           targets: x86_64-pc-windows-msvc
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo clippy --all-targets --no-default-features -- -D warnings
+      - run: cargo clippy -p dkreg --all-targets --no-default-features -- -D warnings
       - run: cargo clippy --all-targets --target x86_64-pc-windows-msvc -- -D warnings
-      - run: cargo doc --no-deps
+      - run: cargo doc -p dkreg --no-deps
         env:
           RUSTDOCFLAGS: -D warnings
       - name: No oci-client type in the public API
@@ -47,7 +48,7 @@ jobs:
             echo "oci-client types appear in the public documentation" >&2
             exit 1
           fi
-      - run: cargo package
+      - run: cargo package --workspace
 
   msrv:
     name: MSRV (1.85)
