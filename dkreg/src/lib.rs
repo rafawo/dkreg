@@ -43,12 +43,21 @@
 //!
 //! - `oci-client` (default): the `Client`. Without it, dkreg has no network code,
 //!   and can only read and clean up images that are in an [`ImageStore`].
-//! - `native-tls` (default): TLS from the operating system.
+//!   It needs one of the other two.
+//! - `native-tls` (default): TLS from the operating system. It is used if both
+//!   are on.
 //! - `rustls`: TLS from rustls, for systems without OpenSSL. Use it with
 //!   `default-features = false`.
 //!
 //! The API blocks the calling thread. The client runs its network code on a
 //! thread of its own.
+
+// Without TLS, tokens for an https registry would go to a proxy in the clear.
+#[cfg(all(
+    feature = "oci-client",
+    not(any(feature = "native-tls", feature = "rustls"))
+))]
+compile_error!("the `oci-client` feature needs `native-tls` or `rustls`");
 
 mod digest;
 mod error;
@@ -67,12 +76,12 @@ mod pull;
 pub use digest::{Digest, Hasher};
 pub use error::{Error, Result};
 pub use manifest::{
-    Descriptor, DescriptorPlatform, Image, ImageConfig, ImageIndex, ImageManifest, Layer, Manifest,
+    Descriptor, Image, ImageConfig, ImageIndex, ImageManifest, ImagePlatform, Layer, Manifest,
     RootFs, media_type,
 };
 pub use platform::Platform;
 pub use reference::ImageRef;
-pub use store::{ImageStore, Pruned, StoredImage, StoredLayer};
+pub use store::{ImageStore, Pruned, RemovedImage, StoredImage, StoredLayer};
 
 #[cfg(feature = "oci-client")]
 pub use client::{BlobReader, Client, ClientBuilder, Credentials, FetchedManifest};

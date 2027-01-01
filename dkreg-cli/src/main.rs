@@ -285,7 +285,7 @@ fn run(command: Command) -> Result<()> {
             };
             print(format_args!(
                 "{image}\n{}\n{} in {layers}, in {}\n",
-                pulled.config().platform,
+                pulled.platform(),
                 human(pulled.size()?),
                 store.folder().display()
             ))
@@ -342,7 +342,7 @@ fn run(command: Command) -> Result<()> {
                 print(format_args!(
                     "{}\n  {}, {}, used {}\n  {}\n",
                     image.name(),
-                    image.config().platform,
+                    image.platform(),
                     human(image.size()?),
                     ago(image.last_used()?),
                     image.digest()
@@ -380,7 +380,10 @@ fn run(command: Command) -> Result<()> {
             let store = store.open()?;
             let pruned = store.prune_to(max_size.unwrap_or(u64::MAX))?;
             for image in &pruned.images {
-                print(format_args!("removed {image}\n"))?;
+                print(format_args!(
+                    "removed {} ({})\n",
+                    image.name, image.platform
+                ))?;
             }
             #[cfg(windows)]
             if extracted {
@@ -419,7 +422,7 @@ fn describe(image: &StoredImage) -> Result<serde_json::Value> {
     Ok(json!({
         "name": image.name().to_string(),
         "digest": image.digest(),
-        "platform": image.config().platform,
+        "platform": image.platform(),
         "layers": layers,
     }))
 }

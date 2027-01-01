@@ -55,8 +55,17 @@ impl ImageRef {
     }
 
     /// The digest, if the name has one.
-    pub fn digest(&self) -> Option<&Digest> {
-        self.digest.as_ref()
+    pub fn digest(&self) -> Option<Digest> {
+        self.digest
+    }
+
+    /// Whether both names mean the same image: a tag next to a digest doesn't
+    /// count.
+    pub(crate) fn same_image(&self, other: &Self) -> bool {
+        self.registry == other.registry
+            && self.repository == other.repository
+            && self.digest == other.digest
+            && (self.digest.is_some() || self.tag == other.tag)
     }
 
     /// The same repository with another tag.
@@ -94,7 +103,7 @@ fn is_path_component(text: &str) -> bool {
             .all(|sep| matches!(sep, "" | "." | "_" | "__") || sep.bytes().all(|b| b == b'-'))
 }
 
-fn is_tag(text: &str) -> bool {
+pub(crate) fn is_tag(text: &str) -> bool {
     let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
     text.len() <= 128 && text.starts_with(word) && text.chars().all(|c| word(c) || ".-".contains(c))
 }
@@ -121,16 +130,27 @@ pub(crate) fn is_registry(text: &str) -> bool {
             && !l.ends_with('-')
             && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
     };
+    // URLs read hosts such as 127.1 and 0x7f.0.0.1 as other addresses.
+    let last = host.rsplit('.').next().unwrap_or_default();
+    let number = last.bytes().all(|b| b.is_ascii_digit()) || last.to_lowercase().starts_with("0x");
     host.split('.').all(label)
+        && (!number || host.parse::<std::net::Ipv4Addr>().is_ok())
         && port.is_none_or(|p| p.bytes().all(|b| b.is_ascii_digit()) && p.parse::<u16>().is_ok())
 }
 
-/// Docker Hub answers to several names.
-pub(crate) fn canonical_registry(registry: &str) -> &str {
-    match registry {
-        "index.docker.io" | "registry-1.docker.io" => DOCKER_HUB,
-        other => other,
+/// One spelling for every registry: lowercase, and one name for Docker Hub.
+pub(crate) fn canonical_registry(registry: &str) -> String {
+    let registry = registry.to_ascii_lowercase();
+    match registry.as_str() {
+        "index.docker.io" | "registry-1.docker.io" => DOCKER_HUB.to_owned(),
+        _ => registry,
     }
+}
+
+/// Registries can answer with any text, but only these can be names.
+#[cfg_attr(not(feature = "oci-client"), allow(dead_code))]
+pub(crate) fn is_repository(text: &str) -> bool {
+    text.len() <= 255 && text.split('/').all(is_path_component)
 }
 
 impl FromStr for ImageRef {
@@ -164,12 +184,16 @@ impl FromStr for ImageRef {
             return Err(invalid("the registry is not a valid host name"));
         }
         let registry = canonical_registry(registry);
+        if registry == DOCKER_HUB && name.len() == 64 && name.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err(invalid("this is an image ID, not a name"));
+        }
         let repository = if registry == DOCKER_HUB && !repository.contains('/') {
             format!("library/{repository}")
         } else {
             repository.to_owned()
         };
-        if repository.len() > 255 || !repository.split('/').all(is_path_component) {
+        if !is_repository(&repository) {
             return Err(invalid(
                 "the repository needs lowercase letters, digits and single separators",
             ));
@@ -182,7 +206,7 @@ impl FromStr for ImageRef {
             (tag, _) => tag,
         };
         Ok(ImageRef {
-            registry: registry.to_owned(),
+            registry,
             repository,
             tag: tag.map(str::to_owned),
             digest,
@@ -219,6 +243,12 @@ mod tests {
             ),
             ("localhost/a", "localhost/a:latest".to_owned()),
             (
+                "registry-1.docker.io/a/b",
+                "docker.io/a/b:latest".to_owned(),
+            ),
+            ("MyHost.local/app", "myhost.local/app:latest".to_owned()),
+            ("10.0.0.1:5000/a", "10.0.0.1:5000/a:latest".to_owned()),
+            (
                 "localhost:5000/a/b:v1.0-x",
                 "localhost:5000/a/b:v1.0-x".to_owned(),
             ),
@@ -235,6 +265,16 @@ mod tests {
             assert_eq!(parsed.to_string(), output);
             assert_eq!(output.parse::<ImageRef>().unwrap(), parsed);
         }
+    }
+
+    #[test]
+    fn with_tag_replaces_the_digest() {
+        let name: ImageRef = "a.b/c".parse().unwrap();
+        let pinned = name.with_digest(Digest::of(b"x"));
+        assert_eq!(pinned.with_tag("2").unwrap().to_string(), "a.b/c:2");
+        assert!(pinned.with_tag("no/tag").is_err());
+        let tagged: ImageRef = format!("a.b/c:1@{}", Digest::of(b"x")).parse().unwrap();
+        assert!(tagged.same_image(&pinned) && !tagged.same_image(&name));
     }
 
     #[test]
@@ -258,6 +298,14 @@ mod tests {
             "[::1/c",
             "[::1]x/c",
             "-a.b/c",
+            "2130706433:5000/a",
+            "0x7f.1/a",
+            "0177.0.0.1/a",
+            "127.1/a",
+            "192.168.1.256/a",
+            &"a".repeat(64),
+            &format!("a.b/{}", "a".repeat(256)),
+            &format!("a.b/c:{}", "a".repeat(129)),
         ] {
             assert!(bad.parse::<ImageRef>().is_err(), "{bad:?}");
         }

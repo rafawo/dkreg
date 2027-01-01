@@ -65,3 +65,11 @@ fn docker_hub_hands_out_anonymous_tokens() {
     let small = image.layers().last().unwrap();
     client.open_blob(&name, small.descriptor()).unwrap();
 }
+
+#[test]
+#[ignore = "needs the network"]
+fn gitlab_has_its_token_service_on_another_host() {
+    let client = Client::new().unwrap();
+    let name = "registry.gitlab.com/gitlab-org/gitlab-runner:latest";
+    client.manifest(&name.parse().unwrap()).unwrap();
+}

@@ -18,22 +18,36 @@ targets = ["x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc"]
 
 [features]
 default = ["oci-client", "native-tls"]
-## The registry `Client`, on top of the oci-client crate. Without it, dkreg has
-## no network code, and only works with images that are already stored.
-oci-client = ["dep:oci-client", "dep:tokio", "dep:futures-util"]
-## TLS from the operating system: SChannel on Windows, OpenSSL on Linux.
-native-tls = ["oci-client?/native-tls"]
+## The registry `Client`, on top of the oci-client crate. It needs one of the two
+## TLS features. Without it, dkreg has no network code, and only works with images
+## that are already stored.
+oci-client = [
+    "dep:oci-client",
+    "dep:tokio",
+    "dep:futures-util",
+    "dep:reqwest",
+    "dep:tower",
+    "dep:http",
+    "dep:http-body-util",
+]
+## TLS from the operating system: SChannel on Windows, OpenSSL on Linux. It is
+## used if both TLS features are on.
+native-tls = ["oci-client", "oci-client/native-tls"]
 ## TLS from rustls, for systems without OpenSSL.
-rustls = ["oci-client?/rustls-tls"]
+rustls = ["oci-client", "oci-client/rustls-tls"]
 
 [dependencies]
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1.0.100", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
-oci-client = { version = "0.20", default-features = false, optional = true }
-tokio = { version = "1", features = ["rt-multi-thread"], optional = true }
-futures-util = { version = "0.3", default-features = false, optional = true }
 fs4 = "1"
+oci-client = { version = "0.20", default-features = false, optional = true }
+tokio = { version = "1", features = ["rt-multi-thread", "time"], optional = true }
+futures-util = { version = "0.3", default-features = false, optional = true }
+reqwest = { version = "0.13", default-features = false, features = ["stream"], optional = true }
+tower = { version = "0.5", default-features = false, features = ["util"], optional = true }
+http = { version = "1", optional = true }
+http-body-util = { version = "0.1", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-version = "0.101"

@@ -89,7 +89,7 @@ impl Extracted {
         print(format_args!(
             "{}\n{}\n",
             self.image.name(),
-            self.image.config().platform
+            self.image.platform()
         ))?;
         self.layers
             .iter()

@@ -30,7 +30,10 @@ pub fn note(text: fmt::Arguments) {
 }
 
 /// How long ago something was.
-pub fn ago(time: SystemTime) -> String {
+pub fn ago(time: Option<SystemTime>) -> String {
+    let Some(time) = time else {
+        return "at an unknown time".into();
+    };
     let seconds = time.elapsed().unwrap_or_default().as_secs();
     let (count, unit) = match seconds {
         0..60 => return "just now".into(),
@@ -68,7 +71,7 @@ impl Progress {
         let mut state = self.lock();
         let message = match progress {
             LayerProgress::Downloading(bytes) => {
-                state.layers.insert(*layer.digest(), (bytes, size));
+                state.layers.insert(layer.digest(), (bytes, size));
                 let due = |drawn: Instant| drawn.elapsed() > Duration::from_millis(100);
                 if self.terminal && state.drawn.is_none_or(due) {
                     state.drawn = Some(Instant::now());
