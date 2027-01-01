@@ -532,9 +532,11 @@ fn registry_names_ignore_case() {
 fn gives_up_early_if_nobody_listens() {
     let client = dkreg::Client::builder()
         .plain_http("127.0.0.1:1")
-        .retry_delay(Duration::from_millis(200));
+        .retry_delay(Duration::from_millis(500));
     let start = Instant::now();
     let name = "127.0.0.1:1/a".parse().unwrap();
     client.build().unwrap().manifest(&name).unwrap_err();
-    assert!(start.elapsed() < Duration::from_secs(3));
+    // Two waits take 1.5 seconds and five take 15.5. Windows also needs two
+    // seconds to notice that a port is closed.
+    assert!(start.elapsed() < Duration::from_secs(12));
 }
