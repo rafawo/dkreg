@@ -10,20 +10,26 @@ use std::{
     collections::HashMap,
     fmt,
     io::{Read, Write},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
 use crate::{
-    Descriptor, Digest, Error, Hasher, Image, ImageConfig, ImageRef, ImageStore, Manifest,
-    Platform, Result,
-    backend::{Backend, Chunks, Config, OciBackend},
+    Descriptor, Digest, Error, Hasher, Image, ImageConfig, ImageRef, Manifest, Platform, Result,
+    backend::{Backend, Chunks, Config, OciBackend, unreachable},
     pull::download,
-    reference::{canonical_registry, is_registry},
+    reference::{canonical_registry, is_registry, is_repository, is_tag},
+    store::Lease,
 };
 
-/// Manifests and configs are small; anything larger is refused.
+/// Configs are small; anything larger is refused. The backend limits manifests.
 const MAX_CONFIG_SIZE: u64 = 8 * 1024 * 1024;
+
+/// Larger times overflow somewhere below.
+const MAX_TIME: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// How to sign in to a registry.
 #[derive(Clone)]
@@ -66,6 +72,43 @@ impl fmt::Debug for Credentials {
     }
 }
 
+/// Tells requests to give up. Clones share it.
+#[derive(Clone, Default)]
+pub(crate) struct Stop {
+    failed: Arc<AtomicBool>,
+    cancelled: Option<Arc<AtomicBool>>,
+}
+
+impl Stop {
+    pub fn set(&self) {
+        self.failed.store(true, Ordering::Relaxed);
+    }
+
+    pub fn is_set(&self) -> bool {
+        let cancelled = self.cancelled.as_ref();
+        self.failed.load(Ordering::Relaxed) || cancelled.is_some_and(|c| c.load(Ordering::Relaxed))
+    }
+
+    pub fn check(&self) -> Result<()> {
+        if self.is_set() {
+            return Err(Error::Cancelled);
+        }
+        Ok(())
+    }
+
+    pub fn sleep(&self, mut time: Duration) -> Result<()> {
+        loop {
+            self.check()?;
+            if time.is_zero() {
+                return Ok(());
+            }
+            let step = time.min(Duration::from_millis(100));
+            std::thread::sleep(step);
+            time -= step;
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Retry {
     attempts: u32,
@@ -74,22 +117,26 @@ struct Retry {
 
 impl Retry {
     /// Waits before the next attempt, or gives the error back if there is none.
-    fn wait(&self, failures: u32, error: Error) -> Result<()> {
-        if failures > self.attempts || !error.is_transient() {
+    fn wait(&self, failures: u32, error: Error, stop: &Stop) -> Result<()> {
+        // A wrong name or a closed port is unlikely to change soon.
+        let attempts = self
+            .attempts
+            .min(if unreachable(&error) { 2 } else { u32::MAX });
+        if failures > attempts || !error.is_transient() {
             return Err(error);
         }
-        std::thread::sleep(self.delay * 2u32.saturating_pow(failures - 1).min(32));
-        Ok(())
+        let factor = 2u32.saturating_pow(failures - 1).min(32);
+        stop.sleep(self.delay.saturating_mul(factor).min(MAX_TIME))
     }
 
-    fn run<T>(&self, mut request: impl FnMut() -> Result<T>) -> Result<T> {
+    fn run<T>(&self, stop: &Stop, mut request: impl FnMut() -> Result<T>) -> Result<T> {
         let mut failures = 0;
         loop {
             match request() {
                 Ok(value) => return Ok(value),
                 Err(error) => {
                     failures += 1;
-                    self.wait(failures, error)?;
+                    self.wait(failures, error, stop)?;
                 }
             }
         }
@@ -100,6 +147,7 @@ impl Retry {
 #[derive(Clone, Debug)]
 pub struct ClientBuilder {
     credentials: HashMap<String, Credentials>,
+    token_services: HashMap<String, Vec<String>>,
     plain_http: Vec<String>,
     timeout: Duration,
     retries: u32,
@@ -111,13 +159,28 @@ impl ClientBuilder {
     /// sent to that registry and its token service.
     pub fn credentials(mut self, registry: &str, credentials: Credentials) -> Self {
         self.credentials
-            .insert(canonical_registry(registry).to_owned(), credentials);
+            .insert(canonical_registry(registry), credentials);
+        self
+    }
+
+    /// Lets `registry` send its [`credentials`](Self::credentials) to a token
+    /// service on another host, for example `https://gitlab.example.com` for
+    /// `registry.example.com`. Otherwise requests with credentials fail with
+    /// [`Error::UntrustedTokenService`], which names the service.
+    ///
+    /// The services of Docker Hub and GitLab.com are known, and anonymous
+    /// requests, which have no secrets, can use any service.
+    pub fn token_service(mut self, registry: &str, service: &str) -> Self {
+        self.token_services
+            .entry(canonical_registry(registry))
+            .or_default()
+            .push(service.to_owned());
         self
     }
 
     /// Uses unencrypted HTTP for `registry`, for example `localhost:5000`.
     pub fn plain_http(mut self, registry: &str) -> Self {
-        self.plain_http.push(registry.to_owned());
+        self.plain_http.push(canonical_registry(registry));
         self
     }
 
@@ -143,11 +206,19 @@ impl ClientBuilder {
     }
 
     /// Creates the client. It connects on the first request.
+    ///
+    /// Fails with [`Error::InvalidReference`] if the settings name something
+    /// that can't be a registry, such as `https://docker.io`.
     pub fn build(self) -> Result<Client> {
+        let registries = self.credentials.keys().chain(self.token_services.keys());
+        for registry in registries.chain(&self.plain_http) {
+            check_registry(registry)?;
+        }
         let backend = OciBackend::new(Config {
             credentials: self.credentials,
+            token_services: self.token_services,
             plain_http: self.plain_http,
-            timeout: self.timeout,
+            timeout: self.timeout.clamp(Duration::from_millis(1), MAX_TIME),
         })?;
         Ok(Client {
             backend: Arc::new(backend),
@@ -155,6 +226,7 @@ impl ClientBuilder {
                 attempts: self.retries,
                 delay: self.retry_delay,
             },
+            stop: Stop::default(),
         })
     }
 }
@@ -171,11 +243,26 @@ pub struct FetchedManifest {
     pub manifest: Manifest,
 }
 
+fn check_registry(registry: &str) -> Result<()> {
+    if is_registry(registry) {
+        return Ok(());
+    }
+    Err(Error::InvalidReference {
+        input: registry.to_owned(),
+        reason: "the registry is not a valid host name",
+    })
+}
+
 /// A client for any number of registries. Clones share their connections.
+///
+/// It uses the proxy of the system, or the one in the `HTTPS_PROXY`,
+/// `HTTP_PROXY` and `NO_PROXY` environment variables, except for registries on
+/// this computer.
 #[derive(Clone)]
 pub struct Client {
     backend: Arc<dyn Backend>,
     retry: Retry,
+    pub(crate) stop: Stop,
 }
 
 impl Client {
@@ -188,10 +275,25 @@ impl Client {
     pub fn builder() -> ClientBuilder {
         ClientBuilder {
             credentials: HashMap::new(),
+            token_services: HashMap::from([(
+                "registry.gitlab.com".to_owned(),
+                vec!["https://gitlab.com".to_owned()],
+            )]),
             plain_http: Vec::new(),
             timeout: Duration::from_secs(60),
             retries: 5,
             retry_delay: Duration::from_millis(500),
+        }
+    }
+
+    /// A client whose requests give up when this one's caller wants them to.
+    pub(crate) fn stoppable(&self, cancelled: Option<Arc<AtomicBool>>) -> Self {
+        Self {
+            stop: Stop {
+                failed: Arc::default(),
+                cancelled,
+            },
+            ..self.clone()
         }
     }
 
@@ -205,30 +307,24 @@ impl Client {
     }
 
     /// Resolves an image and also returns its manifest as it was sent. Content
-    /// that is in `store` is taken from there, and the config is added to it.
+    /// that is in the store is taken from there, and the config is added to it.
     pub(crate) fn resolve_with(
         &self,
         name: &ImageRef,
         platform: &Platform,
-        store: Option<&ImageStore>,
+        store: Option<&Lease>,
     ) -> Result<(Vec<u8>, Image)> {
-        let mut fetched = self.manifest(name)?;
+        let mut fetched = match name.digest() {
+            Some(digest) => self.stored_manifest(name, digest, store)?,
+            None => self.manifest(name)?,
+        };
         let mut index_digest = None;
+        let mut listed = None;
         if let Manifest::Index(index) = &fetched.manifest {
-            let digest = platform.select(&index.manifests)?.digest;
+            let entry = platform.select(&index.manifests)?;
             index_digest = Some(fetched.digest);
-            let stored = match store {
-                Some(store) => store.read_small(&digest)?,
-                None => None,
-            };
-            fetched = match stored {
-                Some(raw) => FetchedManifest {
-                    manifest: Manifest::parse(&raw)?,
-                    digest,
-                    raw,
-                },
-                None => self.manifest(&name.with_digest(digest))?,
-            };
+            listed = entry.platform.clone();
+            fetched = self.stored_manifest(name, entry.digest, store)?;
         }
         let Manifest::Image(manifest) = fetched.manifest else {
             return Err(Error::InvalidManifest(
@@ -236,43 +332,73 @@ impl Client {
             ));
         };
         let config = self.config(name, &manifest.config, store)?;
-        if index_digest.is_none() && !platform.matches(&config.platform) {
-            return Err(platform.no_match([&config.platform]));
+        let image = Image::new(fetched.digest, index_digest, listed, manifest, config)?;
+        // The config can tell what the index left out.
+        if !platform.matches(image.platform()) {
+            return Err(platform.no_match([image.platform()]));
         }
-        let image = Image::new(fetched.digest, index_digest, manifest, config)?;
         Ok((fetched.raw, image))
+    }
+
+    /// A manifest from the store, or from the registry if it isn't there.
+    fn stored_manifest(
+        &self,
+        name: &ImageRef,
+        digest: Digest,
+        store: Option<&Lease>,
+    ) -> Result<FetchedManifest> {
+        if let Some(lease) = store {
+            lease.hold([digest])?;
+            if let Some(raw) = lease.store.read_small(&digest)? {
+                return Ok(FetchedManifest {
+                    manifest: Manifest::parse(&raw)?,
+                    digest,
+                    raw,
+                });
+            }
+        }
+        self.manifest(&name.with_digest(digest))
     }
 
     fn config(
         &self,
         name: &ImageRef,
         blob: &Descriptor,
-        store: Option<&ImageStore>,
+        store: Option<&Lease>,
     ) -> Result<ImageConfig> {
         if blob.size > MAX_CONFIG_SIZE {
             return Err(Error::InvalidManifest(
                 "the image config is too large".into(),
             ));
         }
-        if let Some(store) = store {
-            download(self, name, blob, store, &|_| true)?;
-            // Read it from the registry below if the stored copy is damaged.
-            if let Some(config) = store.read_small(&blob.digest)? {
-                return ImageConfig::parse(&config);
+        let Some(lease) = store else {
+            let mut config = Vec::new();
+            self.open_blob(name, blob)?.read_to_end(&mut config)?;
+            return ImageConfig::parse(&config);
+        };
+        lease.hold([blob.digest])?;
+        if lease.store.read_small(&blob.digest)?.is_none() {
+            // A damaged one would count as stored.
+            if lease.store.has(blob)? {
+                lease.store.discard(&blob.digest)?;
             }
+            download(self, name, blob, lease, &|_| ())?;
         }
-        let mut config = Vec::new();
-        self.open_blob(name, blob)?.read_to_end(&mut config)?;
-        ImageConfig::parse(&config)
+        match lease.store.read_small(&blob.digest)? {
+            Some(config) => ImageConfig::parse(&config),
+            None => Err(Error::LayerNotStored(blob.digest)),
+        }
     }
 
     /// Reads a manifest without picking a platform.
     pub fn manifest(&self, name: &ImageRef) -> Result<FetchedManifest> {
-        let raw = self.retry.run(|| self.backend.manifest(name))?;
+        let raw = self
+            .retry
+            .run(&self.stop, || self.backend.manifest(name, &self.stop))?;
         let digest = Digest::of(&raw);
-        if let Some(expected) = name.digest().filter(|expected| **expected != digest) {
+        if let Some(expected) = name.digest().filter(|expected| *expected != digest) {
             return Err(Error::DigestMismatch {
-                expected: *expected,
+                expected,
                 actual: digest,
             });
         }
@@ -316,21 +442,24 @@ impl Client {
         Ok(reader)
     }
 
-    /// Lists every tag of the repository in `name`.
+    /// Lists every tag of the repository in `name`. Text that can't be a tag is
+    /// left out.
     pub fn tags(&self, name: &ImageRef) -> Result<Vec<String>> {
-        self.retry.run(|| self.backend.tags(name))
+        let list = || self.backend.tags(name, &self.stop);
+        let mut tags = self.retry.run(&self.stop, list)?;
+        tags.retain(|tag| is_tag(tag));
+        Ok(tags)
     }
 
-    /// Lists every repository of a registry, if the registry allows it.
+    /// Lists every repository of a registry, if the registry allows it. Text
+    /// that can't be a repository is left out.
     pub fn catalog(&self, registry: &str) -> Result<Vec<String>> {
-        if !is_registry(registry) {
-            return Err(Error::InvalidReference {
-                input: registry.to_owned(),
-                reason: "the registry is not a valid host name",
-            });
-        }
-        self.retry
-            .run(|| self.backend.catalog(canonical_registry(registry)))
+        let registry = canonical_registry(registry);
+        check_registry(&registry)?;
+        let list = || self.backend.catalog(&registry, &self.stop);
+        let mut repositories = self.retry.run(&self.stop, list)?;
+        repositories.retain(|repository| is_repository(repository));
+        Ok(repositories)
     }
 }
 
@@ -342,10 +471,11 @@ impl fmt::Debug for Client {
 
 /// Reads a blob and checks its size and digest.
 ///
-/// A broken connection is resumed where it stopped. The last read fails with
-/// [`Error::DigestMismatch`] if the content is wrong, so only trust the content
-/// once a read has returned `Ok(0)`. `Error::from` turns the `std::io::Error` of
-/// a failed read back into the dkreg error.
+/// A broken connection is resumed where it stopped. Wrong content is noticed
+/// before the last piece is handed out, and the read fails with
+/// [`Error::DigestMismatch`]. So only trust the content once all of it has been
+/// read; if you stop earlier, call [`finish`](Self::finish). `Error::from` turns
+/// the `std::io::Error` of a failed read back into the dkreg error.
 pub struct BlobReader {
     client: Client,
     name: ImageRef,
@@ -367,7 +497,15 @@ impl BlobReader {
         self.blob.size
     }
 
-    /// Puts the next piece in the buffer, or checks the digest at the end.
+    /// Reads and checks what is left, for callers that don't need all of it.
+    pub fn finish(mut self) -> Result<()> {
+        while self.received < self.blob.size {
+            self.fill()?;
+        }
+        self.check()
+    }
+
+    /// Puts the next piece in the buffer, unless the content is wrong.
     fn fill(&mut self) -> Result<()> {
         while self.received < self.blob.size {
             match self.next_chunk() {
@@ -375,13 +513,17 @@ impl BlobReader {
                     self.failures = 0;
                     self.received += chunk.len() as u64;
                     if self.received > self.blob.size {
-                        return Err(Error::InvalidManifest(format!(
+                        self.chunks = None;
+                        return Err(Error::InvalidResponse(format!(
                             "{} is larger than the {} bytes in the manifest",
                             self.blob.digest, self.blob.size
                         )));
                     }
                     if let Some(hasher) = &mut self.hasher {
                         hasher.update(&chunk);
+                    }
+                    if self.received == self.blob.size {
+                        self.check()?;
                     }
                     self.buffer = chunk;
                     self.consumed = 0;
@@ -390,10 +532,15 @@ impl BlobReader {
                 Err(error) => {
                     self.chunks = None;
                     self.failures += 1;
-                    self.client.retry.wait(self.failures, error)?;
+                    let client = &self.client;
+                    client.retry.wait(self.failures, error, &client.stop)?;
                 }
             }
         }
+        self.check()
+    }
+
+    fn check(&mut self) -> Result<()> {
         self.chunks = None;
         if let Some(hasher) = self.hasher.take() {
             self.wrong = Some(hasher.finish()).filter(|actual| *actual != self.blob.digest);
@@ -415,6 +562,7 @@ impl BlobReader {
                 &self.name,
                 &self.blob,
                 self.received,
+                &self.client.stop,
             )?),
         };
         chunks

@@ -14,13 +14,20 @@
 //!
 //! - `partial`: unfinished downloads
 //! - `used`: an empty file per image, whose modification time is its last use
+//! - `version`: the version of this layout
 //! - `locks`, `store.lock`, `index.lock`: see below
 //!
-//! Locks are taken in this order. `store.lock` is shared while blobs are added
-//! and exclusive while unused ones are deleted, so that a blob can't disappear
-//! before the image it belongs to is listed. `locks/<digest>` lets one program
-//! at a time download a blob. `index.lock` guards short reads and writes of
-//! `index.json`.
+//! Whoever needs a blob to stay holds a shared lock on `locks/<digest>` (a
+//! [`Lease`]), and blobs are only deleted under an exclusive lock on it. Nobody
+//! ever waits for these locks. They are taken while holding `store.lock`, shared
+//! to use blobs and exclusive to delete them, which makes it safe to delete the
+//! lock files as well. Nobody does slow work with a shared `store.lock`.
+//!
+//! `locks/<digest>.get` is held by the one program that downloads the blob. The
+//! others wait for it, without holding any other lock that someone waits for.
+//!
+//! `index.lock` guards short reads and writes of `index.json`. It is taken
+//! after `store.lock`.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -29,24 +36,29 @@ use std::{
     io::{self, Read, Write},
     ops::Deref,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::SystemTime,
 };
 
 use fs4::FileExt;
 
 use crate::{
-    Descriptor, Digest, Error, Image, ImageConfig, ImageIndex, ImageRef, Layer, Manifest, Platform,
-    Result, media_type,
+    Descriptor, Digest, Error, Hasher, Image, ImageConfig, ImageIndex, ImagePlatform, ImageRef,
+    Layer, Manifest, Platform, Result, media_type,
 };
 
 /// Holds the image name of an entry in `index.json`.
 const NAME: &str = "org.opencontainers.image.ref.name";
 /// Holds the digest of the image index the image was picked from.
 const INDEX_DIGEST: &str = "io.github.rafawo.dkreg.index";
+/// The layout of the `dkreg` folder. Programs that know another one must not
+/// touch the store.
+const VERSION: &str = "1";
+/// No manifest or config is larger than this.
+const MAX_SMALL: u64 = 32 * 1024 * 1024;
 
 /// Names the path in the message of an I/O error.
-fn at<T>(path: &Path, result: io::Result<T>) -> Result<T> {
+pub(crate) fn at<T>(path: &Path, result: io::Result<T>) -> Result<T> {
     result.map_err(|e| Error::Io(io::Error::new(e.kind(), format!("{}: {e}", path.display()))))
 }
 
@@ -84,11 +96,64 @@ fn lock(path: &Path, exclusive: bool) -> Result<Lock> {
     Ok(Lock(file))
 }
 
+/// Takes an exclusive lock, unless someone else has any lock on the file.
+fn try_lock(path: &Path, file: File) -> Result<Option<Lock>> {
+    match FileExt::try_lock(&file) {
+        Ok(()) => Ok(Some(Lock(file))),
+        Err(fs4::TryLockError::WouldBlock) => Ok(None),
+        Err(fs4::TryLockError::Error(e)) => at(path, Err(e)),
+    }
+}
+
+/// Keeps blobs from being deleted while it exists, also by other programs.
+pub(crate) struct Lease {
+    pub store: ImageStore,
+    locks: Mutex<HashMap<Digest, Lock>>,
+}
+
+impl Lease {
+    pub fn new(store: &ImageStore) -> Self {
+        Self {
+            store: store.clone(),
+            locks: Mutex::default(),
+        }
+    }
+
+    fn locks(&self) -> std::sync::MutexGuard<'_, HashMap<Digest, Lock>> {
+        self.locks.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Adds blobs, whether or not they are stored yet.
+    #[cfg_attr(not(feature = "oci-client"), allow(dead_code))]
+    pub fn hold(&self, blobs: impl IntoIterator<Item = Digest>) -> Result<()> {
+        let _store = lock(&self.store.own("store.lock"), false)?;
+        self.hold_locked(blobs)
+    }
+
+    /// Needs the store lock.
+    fn hold_locked(&self, blobs: impl IntoIterator<Item = Digest>) -> Result<()> {
+        let mut locks = self.locks();
+        for blob in blobs {
+            if let std::collections::hash_map::Entry::Vacant(entry) = locks.entry(blob) {
+                entry.insert(lock(&self.store.lock_path(&blob), false)?);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Debug for Lease {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("Lease").field(&self.store.root).finish()
+    }
+}
+
 /// A folder of images on disk, in which every layer exists only once.
 ///
 /// Several threads and programs can use the same folder at the same time. A
 /// layer that two of them need is downloaded once. Nothing is deleted until you
-/// call [`remove`](Self::remove) and [`prune`](Self::prune).
+/// call [`prune`](Self::prune), which leaves alone what a [`StoredImage`] from a
+/// pull or from [`find`](Self::find) still uses, in any program.
 ///
 /// ```no_run
 /// use dkreg::{ImageStore, Platform};
@@ -122,11 +187,25 @@ impl ImageStore {
             root: at(folder, std::path::absolute(folder))?.into(),
         };
         let _lock = store.lock_index(true)?;
+        // Write only what is known to be missing. After any other error, a fresh
+        // file could replace one that lists images.
+        let read = |path: &Path| at(path, found(fs::read(path)));
+        let version = store.own("version");
+        match read(&version)? {
+            None => store.replace(&version, VERSION.as_bytes())?,
+            Some(content) if content.trim_ascii() == VERSION.as_bytes() => {}
+            Some(_) => {
+                return Err(Error::InvalidManifest(format!(
+                    "{} was made by another version of dkreg",
+                    store.root.display()
+                )));
+            }
+        }
         let layout = store.root.join("oci-layout");
-        if !layout.exists() {
+        if read(&layout)?.is_none() {
             store.replace(&layout, br#"{"imageLayoutVersion":"1.0.0"}"#)?;
         }
-        if !store.root.join("index.json").exists() {
+        if read(&store.root.join("index.json"))?.is_none() {
             store.write_index(&ImageIndex::new(Vec::new()))?;
         }
         Ok(store)
@@ -167,8 +246,11 @@ impl ImageStore {
         &self.root
     }
 
-    /// Every image in the store. An image whose manifest or config is missing
-    /// or damaged is left out.
+    /// Every image in the store, except for
+    /// [damaged ones](Self::damaged_images).
+    ///
+    /// This only lists the images: a [`prune`](Self::prune) can delete their
+    /// layers at any time. Use [`find`](Self::find) to work with an image.
     pub fn images(&self) -> Result<Vec<StoredImage>> {
         let entries = self.read_index()?.manifests;
         let mut images = Vec::new();
@@ -178,20 +260,36 @@ impl ImageStore {
         Ok(images)
     }
 
+    /// The names of the images whose manifest or config is missing or damaged.
+    /// Pulling them again repairs them.
+    pub fn damaged_images(&self) -> Result<Vec<ImageRef>> {
+        let mut damaged = Vec::new();
+        for entry in &self.read_index()?.manifests {
+            if self.load(entry)?.is_none() {
+                damaged.extend(entry_name(entry));
+            }
+        }
+        Ok(damaged)
+    }
+
     /// Finds an image without using the network, picking the best match for
-    /// `platform` as a pull would. Counts as using the image.
+    /// `platform` as a pull would. Counts as using the image, and keeps its
+    /// layers from being pruned for as long as the result exists.
     ///
     /// The image can lack layers that were skipped or deleted; see
     /// [`StoredLayer::is_stored`].
     pub fn find(&self, name: &ImageRef, platform: &Platform) -> Result<Option<StoredImage>> {
+        let _store = lock(&self.own("store.lock"), false)?;
         let mut entries = self.read_index()?.manifests;
-        entries.retain(|entry| entry_name(entry).as_ref() == Some(name));
+        entries.retain(|entry| names(entry, name));
         let Ok(entry) = platform.select(&entries) else {
             return Ok(None);
         };
         let image = self.load(entry)?;
-        if image.is_some() {
-            self.touch(&entry.digest)?;
+        if let Some(image) = &image {
+            image.lease.hold_locked(blobs(&image.image))?;
+            // The image is as good if the time of use can't be written.
+            let _ = self.touch(&entry.digest);
         }
         Ok(image)
     }
@@ -203,9 +301,7 @@ impl ImageStore {
         let _lock = self.lock_index(true)?;
         let mut index = self.parse_index()?;
         let before = index.manifests.len();
-        index
-            .manifests
-            .retain(|entry| entry_name(entry).as_ref() != Some(name));
+        index.manifests.retain(|entry| !names(entry, name));
         let removed = index.manifests.len() < before;
         if removed {
             self.write_index(&index)?;
@@ -213,24 +309,21 @@ impl ImageStore {
         Ok(removed)
     }
 
-    /// Deletes layers that no image uses, and unfinished downloads. Waits for
-    /// running pulls to finish first.
+    /// Deletes layers that no image uses, and unfinished downloads. Leaves alone
+    /// what is in use, such as the downloads of a running pull.
     pub fn prune(&self) -> Result<Pruned> {
         self.prune_to(u64::MAX)
     }
 
     /// Like [`prune`](Self::prune), and then removes the images that were not
     /// used for the longest time until the store takes at most `max_bytes`.
+    /// Images in use stay, even if that leaves more than `max_bytes`.
     pub fn prune_to(&self, max_bytes: u64) -> Result<Pruned> {
         let _store = lock(&self.own("store.lock"), true)?;
         let _index = self.lock_index(true)?;
         let mut index = self.parse_index()?;
         let mut pruned = Pruned::default();
 
-        let mut sizes = HashMap::new();
-        for (path, size) in self.files("blobs/sha256")? {
-            sizes.insert(path, size);
-        }
         let mut images = Vec::new();
         for entry in &index.manifests {
             let mut blobs = HashSet::new();
@@ -238,58 +331,95 @@ impl ImageStore {
             images.push((self.last_used(&entry.digest)?, entry.clone(), blobs));
         }
         images.sort_by_key(|(used, ..)| *used);
-
-        let mut users: HashMap<PathBuf, usize> = HashMap::new();
+        let mut users: HashMap<Digest, usize> = HashMap::new();
         for blob in images.iter().flat_map(|(.., blobs)| blobs) {
-            *users.entry(self.blob_path(blob)).or_default() += 1;
+            *users.entry(*blob).or_default() += 1;
         }
-        let mut total: u64 = sizes
-            .iter()
-            .filter(|(path, _)| users.contains_key(*path))
-            .map(|(_, size)| size)
-            .sum();
+
+        // First what needs no change of the list, which a full disk can prevent.
+        let mut sizes = HashMap::new();
+        for (path, size) in self.files("blobs/sha256")? {
+            // Other files are not ours.
+            let Some(blob) = blob_of(&path) else { continue };
+            if users.contains_key(&blob) {
+                sizes.insert(blob, size);
+            } else if !self.in_use(&blob)? {
+                pruned.delete(&path, size);
+            }
+        }
+        for (path, size) in self.files("dkreg/partial")? {
+            // The others are leftovers of `replace`, which needs the index lock.
+            let in_use = blob_of(&path).map(|blob| self.in_use(&blob));
+            if !in_use.transpose()?.unwrap_or(false) {
+                pruned.delete(&path, size);
+            }
+        }
+
+        let mut total: u64 = sizes.values().sum();
+        let mut unused = Vec::new();
         for (_, entry, blobs) in &images {
             if total <= max_bytes {
                 break;
             }
-            for path in blobs.iter().map(|blob| self.blob_path(blob)) {
-                let count = users.get_mut(&path).expect("counted above");
+            if self.in_use(&entry.digest)? {
+                continue;
+            }
+            for blob in blobs {
+                let count = users.get_mut(blob).expect("counted above");
                 *count -= 1;
                 if *count == 0 {
-                    users.remove(&path);
-                    total -= sizes.get(&path).copied().unwrap_or(0);
+                    users.remove(blob);
+                    if let Some(size) = sizes.remove(blob) {
+                        total -= size;
+                        unused.push((*blob, size));
+                    }
                 }
             }
             index.manifests.retain(|other| other != entry);
-            pruned.images.extend(entry_name(entry));
+            pruned
+                .images
+                .extend(entry_name(entry).map(|name| RemovedImage {
+                    name,
+                    platform: entry.platform.clone().unwrap_or_default(),
+                    digest: entry.digest,
+                }));
         }
-
         // Update the list first: an image must not point to deleted content.
-        if !pruned.images.is_empty() {
+        if index.manifests.len() < images.len() {
             self.write_index(&index)?;
         }
-        for (path, size) in sizes {
-            if !users.contains_key(&path) {
-                at(&path, fs::remove_file(&path))?;
-                pruned.freed += size;
+        for (blob, size) in unused {
+            if !self.in_use(&blob)? {
+                pruned.delete(&self.blob_path(&blob), size);
             }
         }
-        for (path, size) in self.files("dkreg/partial")? {
-            at(&path, fs::remove_file(&path))?;
-            pruned.freed += size;
-        }
-        // No download is running, so nobody holds these.
+
+        // What follows takes no space, so it doesn't matter if it fails.
         for (path, _) in self.files("dkreg/locks")? {
-            at(&path, fs::remove_file(&path))?;
+            // The lock of a download is only used by those who hold the other.
+            let blob = blob_of(&path.with_extension(""));
+            if blob.is_none_or(|blob| matches!(self.in_use(&blob), Ok(false))) {
+                let _ = fs::remove_file(&path);
+            }
         }
-        let listed: HashSet<_> = index.manifests.iter().map(|e| e.digest.hex()).collect();
+        let listed: HashSet<_> = index.manifests.iter().map(|e| e.digest).collect();
         for (path, _) in self.files("dkreg/used")? {
-            let name = path.file_name().and_then(|name| name.to_str());
-            if name.is_none_or(|name| !listed.contains(name)) {
-                at(&path, fs::remove_file(&path))?;
+            if blob_of(&path).is_none_or(|image| !listed.contains(&image)) {
+                let _ = fs::remove_file(&path);
             }
         }
         Ok(pruned)
+    }
+
+    /// Whether anyone has a [`Lease`] on the blob. Needs the exclusive store
+    /// lock, without which the answer could change at any time.
+    fn in_use(&self, blob: &Digest) -> Result<bool> {
+        let path = self.lock_path(blob);
+        let file = File::options().read(true).write(true).open(&path);
+        match at(&path, found(file))? {
+            Some(file) => Ok(try_lock(&path, file)?.is_none()),
+            None => Ok(false),
+        }
     }
 
     /// Collects a manifest and everything it points to.
@@ -330,59 +460,89 @@ impl ImageStore {
         };
         let index = entry.annotations.get(INDEX_DIGEST);
         let index = index.and_then(|digest| digest.parse().ok());
-        let image = ImageConfig::parse(&config)
-            .and_then(|config| Image::new(entry.digest, index, manifest, config));
+        let image = ImageConfig::parse(&config).and_then(|config| {
+            Image::new(
+                entry.digest,
+                index,
+                entry.platform.clone(),
+                manifest,
+                config,
+            )
+        });
         Ok(image.ok().map(|image| StoredImage {
-            store: self.clone(),
             name,
             image,
+            lease: Arc::new(Lease::new(self)),
         }))
     }
 
-    /// Lists an image whose blobs are in place. It replaces what the same name
-    /// led to before on the same platform.
+    /// Lists an image whose blobs are in place, and which was pulled for
+    /// `platform`. It replaces what the same name led to before.
     #[cfg_attr(not(feature = "oci-client"), allow(dead_code))]
-    pub(crate) fn add(&self, name: &ImageRef, raw: &[u8], image: Image) -> Result<StoredImage> {
-        let digest = *image.digest();
-        let path = self.blob_path(&digest);
-        if self.read_small(&digest)?.is_none() {
-            self.replace(&path, raw)?;
-        }
+    pub(crate) fn add(
+        &self,
+        name: &ImageRef,
+        platform: &Platform,
+        raw: &[u8],
+        image: Image,
+        lease: Lease,
+    ) -> Result<StoredImage> {
+        let digest = image.digest();
         let kind = image.manifest().media_type.as_deref();
         let kind = kind.unwrap_or(media_type::OCI_MANIFEST);
         let mut entry = Descriptor::new(kind, digest, raw.len() as u64);
-        entry.platform = Some(image.config().platform.clone());
+        entry.platform = Some(image.platform().clone());
         entry.annotations.insert(NAME.into(), name.to_string());
-        if let Some(index) = image.index_digest() {
+        let index_digest = image.index_digest().map(|digest| digest.to_string());
+        if let Some(digest) = &index_digest {
             entry
                 .annotations
-                .insert(INDEX_DIGEST.into(), index.to_string());
+                .insert(INDEX_DIGEST.into(), digest.clone());
         }
         self.touch(&digest)?;
 
         let _lock = self.lock_index(true)?;
+        if self.read_small(&digest)?.is_none() {
+            self.replace(&self.blob_path(&digest), raw)?;
+        }
         let mut index = self.parse_index()?;
-        let same_platform = |other: &Descriptor| match (&entry.platform, &other.platform) {
-            (Some(a), Some(b)) => a.same_target(b),
-            _ => false,
-        };
-        index
-            .manifests
-            .retain(|other| entry_name(other).as_ref() != Some(name) || !same_platform(other));
+        index.manifests.retain(|other| {
+            let Some(theirs) = other.platform.as_ref().filter(|_| names(other, name)) else {
+                return !names(other, name);
+            };
+            // If the name has moved, `find` must not prefer what it led to before.
+            let moved = match (other.annotations.get(INDEX_DIGEST), &index_digest) {
+                (None, None) => other.digest != digest,
+                (theirs, ours) => theirs != ours.as_ref(),
+            };
+            !(theirs.same_target(image.platform()) || moved && platform.matches(theirs))
+        });
         index.manifests.push(entry);
         self.write_index(&index)?;
         Ok(StoredImage {
-            store: self.clone(),
             name: name.clone(),
             image,
+            lease: Arc::new(lease),
         })
     }
 
     /// Reads a manifest or config. A damaged one counts as missing.
     pub(crate) fn read_small(&self, digest: &Digest) -> Result<Option<Vec<u8>>> {
         let path = self.blob_path(digest);
+        let size = at(&path, found(fs::metadata(&path)))?;
+        if size.is_none_or(|metadata| metadata.len() > MAX_SMALL) {
+            return Ok(None);
+        }
         let content = at(&path, found(fs::read(&path)))?;
         Ok(content.filter(|content| Digest::of(content) == *digest))
+    }
+
+    /// Deletes a damaged blob, even if it is in use.
+    pub(crate) fn discard(&self, digest: &Digest) -> Result<()> {
+        let _store = lock(&self.own("store.lock"), true)?;
+        let path = self.blob_path(digest);
+        at(&path, found(fs::remove_file(&path)))?;
+        Ok(())
     }
 
     /// Whether the content is there in full. It was verified when it was
@@ -402,14 +562,17 @@ impl ImageStore {
         self.own("partial").join(digest.hex())
     }
 
-    /// Keeps blobs from being deleted while it is held.
-    pub(crate) fn lock_blobs(&self) -> Result<Lock> {
-        lock(&self.own("store.lock"), false)
+    fn lock_path(&self, blob: &Digest) -> PathBuf {
+        self.own("locks").join(blob.hex())
     }
 
-    /// Held by whoever downloads or deletes this blob.
-    pub(crate) fn lock_blob(&self, digest: &Digest) -> Result<Lock> {
-        lock(&self.own("locks").join(digest.hex()), true)
+    /// Gives the right to download a blob, which the caller has a [`Lease`] on,
+    /// unless someone else is doing that.
+    #[cfg_attr(not(feature = "oci-client"), allow(dead_code))]
+    pub(crate) fn lock_download(&self, blob: &Digest) -> Result<Option<Lock>> {
+        let path = self.lock_path(blob).with_extension("get");
+        let file = at(&path, open_empty(&path))?;
+        try_lock(&path, file)
     }
 
     fn lock_index(&self, exclusive: bool) -> Result<Lock> {
@@ -441,17 +604,24 @@ impl ImageStore {
 
     /// Writes a whole file, so that a crash leaves the old or the new content.
     fn replace(&self, path: &Path, content: &[u8]) -> Result<()> {
-        use std::sync::atomic::{AtomicU32, Ordering};
-        static COUNTER: AtomicU32 = AtomicU32::new(0);
-        let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let name = format!("{}-{unique}.tmp", std::process::id());
-        let new = self.own("partial").join(name);
-        let written = File::create(&new).and_then(|mut file| {
-            file.write_all(content)?;
-            file.sync_all()
-        });
-        at(&new, written)?;
-        at(path, fs::rename(&new, path))
+        // A process ID isn't enough: containers that share the folder can have
+        // the same ones.
+        let (new, mut file) = (0..)
+            .find_map(|unique| {
+                let new = self.own("partial").join(format!("{unique}.tmp"));
+                match File::create_new(&new) {
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => None,
+                    result => Some(at(&new, result).map(|file| (new, file))),
+                }
+            })
+            .expect("one of all numbers is free")?;
+        let written = file.write_all(content).and_then(|()| file.sync_all());
+        drop(file);
+        let result = at(&new, written).and_then(|()| at(path, fs::rename(&new, path)));
+        if result.is_err() {
+            let _ = fs::remove_file(&new);
+        }
+        result
     }
 
     fn touch(&self, manifest: &Digest) -> Result<()> {
@@ -462,11 +632,10 @@ impl ImageStore {
         )
     }
 
-    fn last_used(&self, manifest: &Digest) -> Result<SystemTime> {
+    fn last_used(&self, manifest: &Digest) -> Result<Option<SystemTime>> {
         let path = self.own("used").join(manifest.hex());
         let metadata = at(&path, found(fs::metadata(&path)))?;
-        let time = metadata.map(|m| at(&path, m.modified())).transpose()?;
-        Ok(time.unwrap_or(SystemTime::UNIX_EPOCH))
+        metadata.map(|m| at(&path, m.modified())).transpose()
     }
 
     fn files(&self, folder: &str) -> Result<Vec<(PathBuf, u64)>> {
@@ -475,8 +644,8 @@ impl ImageStore {
             let mut files = Vec::new();
             for entry in fs::read_dir(&folder)? {
                 let entry = entry?;
-                let metadata = entry.metadata()?;
-                if metadata.is_file() {
+                // Another program can have deleted it since.
+                if let Some(metadata) = found(entry.metadata())?.filter(|m| m.is_file()) {
                     files.push((entry.path(), metadata.len()));
                 }
             }
@@ -496,6 +665,23 @@ fn entry_name(entry: &Descriptor) -> Option<ImageRef> {
     entry.annotations.get(NAME)?.parse().ok()
 }
 
+/// Whether the entry is an image that was pulled by this name.
+fn names(entry: &Descriptor, name: &ImageRef) -> bool {
+    entry_name(entry).is_some_and(|other| other.same_image(name))
+}
+
+/// Everything an image consists of.
+pub(crate) fn blobs(image: &Image) -> impl Iterator<Item = Digest> {
+    let layers = image.layers().iter().map(Layer::digest);
+    layers.chain([image.digest(), image.manifest().config.digest])
+}
+
+/// The digest in the name of a file.
+fn blob_of(path: &Path) -> Option<Digest> {
+    let name = path.file_name()?.to_str()?;
+    format!("sha256:{name}").parse().ok()
+}
+
 /// What [`ImageStore::prune`] deleted.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
@@ -503,15 +689,43 @@ pub struct Pruned {
     /// How many bytes were freed.
     pub freed: u64,
     /// The images that were removed to get below the size limit.
-    pub images: Vec<ImageRef>,
+    pub images: Vec<RemovedImage>,
+    /// Files that could not be deleted, for example because another program has
+    /// them open. The next prune tries again.
+    pub kept: Vec<PathBuf>,
+}
+
+impl Pruned {
+    fn delete(&mut self, path: &Path, size: u64) {
+        match found(fs::remove_file(path)) {
+            Ok(Some(())) => self.freed += size,
+            Ok(None) => {}
+            Err(_) => self.kept.push(path.to_owned()),
+        }
+    }
+}
+
+/// An image that [`ImageStore::prune_to`] removed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RemovedImage {
+    /// The name the image was pulled by.
+    pub name: ImageRef,
+    /// The platform it was for.
+    pub platform: ImagePlatform,
+    /// The digest of its manifest.
+    pub digest: Digest,
 }
 
 /// An image in an [`ImageStore`]. Dereferences to its [`Image`].
+///
+/// If it comes from a pull or from [`ImageStore::find`], its layers are not
+/// pruned while it or one of its [`StoredLayer`]s exists.
 #[derive(Clone, Debug)]
 pub struct StoredImage {
-    store: ImageStore,
     name: ImageRef,
     image: Image,
+    lease: Arc<Lease>,
 }
 
 impl StoredImage {
@@ -521,28 +735,28 @@ impl StoredImage {
     }
 
     /// The layers, base layer first.
-    pub fn layers(&self) -> impl DoubleEndedIterator<Item = StoredLayer<'_>> + ExactSizeIterator {
+    pub fn layers(&self) -> impl DoubleEndedIterator<Item = StoredLayer> + ExactSizeIterator {
         self.image.layers().iter().map(|layer| StoredLayer {
-            store: &self.store,
-            layer,
+            layer: layer.clone(),
+            lease: self.lease.clone(),
         })
     }
 
     /// The bytes on disk of the layers that are stored. Images that share
     /// layers each count them.
     pub fn size(&self) -> Result<u64> {
-        let mut size = 0;
+        let mut layers = HashMap::new();
         for layer in self.layers() {
             if layer.is_stored()? {
-                size += layer.descriptor().size;
+                layers.insert(layer.digest(), layer.descriptor().size);
             }
         }
-        Ok(size)
+        Ok(layers.values().sum())
     }
 
-    /// When the image was last pulled or found.
-    pub fn last_used(&self) -> Result<SystemTime> {
-        self.store.last_used(self.image.digest())
+    /// When the image was last pulled or found, if that is known.
+    pub fn last_used(&self) -> Result<Option<SystemTime>> {
+        self.lease.store.last_used(&self.image.digest())
     }
 }
 
@@ -555,55 +769,85 @@ impl Deref for StoredImage {
 }
 
 /// A layer of a [`StoredImage`]. Dereferences to its [`Layer`].
-#[derive(Clone, Copy, Debug)]
-pub struct StoredLayer<'a> {
-    store: &'a ImageStore,
-    layer: &'a Layer,
+#[derive(Clone, Debug)]
+pub struct StoredLayer {
+    layer: Layer,
+    lease: Arc<Lease>,
 }
 
-impl<'a> StoredLayer<'a> {
+impl StoredLayer {
     /// Opens the layer as the registry sent it, usually a compressed tar. Its
     /// media type tells the compression.
     ///
-    /// Fails with [`Error::NotFound`] if the layer was skipped or deleted.
+    /// The content was verified when it was downloaded, and is not verified
+    /// again. Fails with [`Error::LayerNotStored`] if the layer was skipped or
+    /// deleted.
     pub fn open(&self) -> Result<impl Read + io::Seek + Send + use<>> {
-        let path = self.store.blob_path(self.layer.digest());
+        self.file()
+    }
+
+    fn file(&self) -> Result<File> {
+        let path = self.path();
         let file = at(&path, found(File::open(&path)))?;
-        file.ok_or_else(|| Error::NotFound(format!("layer {} in the store", self.layer.digest())))
+        file.ok_or_else(|| Error::LayerNotStored(self.layer.digest()))
     }
 
     /// Where the layer is, or would be if it is not stored. Don't change the
     /// file, because other images can share it.
     pub fn path(&self) -> PathBuf {
-        self.store.blob_path(self.layer.digest())
+        self.lease.store.blob_path(&self.layer.digest())
     }
 
     /// Whether the layer is in the store.
     pub fn is_stored(&self) -> Result<bool> {
-        self.store.has(&self.layer.descriptor)
+        self.lease.store.has(&self.layer.descriptor)
     }
 
-    /// Deletes the layer from the store, for example after unpacking it. Another
-    /// image that has the same layer loses it too, and downloads it again on its
-    /// next pull.
-    pub fn delete_download(&self) -> Result<()> {
-        let _blobs = self.store.lock_blobs()?;
-        let _blob = self.store.lock_blob(self.layer.digest())?;
-        let path = self.store.blob_path(self.layer.digest());
-        at(&path, found(fs::remove_file(&path)))?;
-        Ok(())
+    /// Reads the whole layer to check that the disk still has what was
+    /// downloaded. Otherwise it deletes the layer, so that the next pull
+    /// downloads it again, and fails with [`Error::DigestMismatch`].
+    pub fn verify(&self) -> Result<()> {
+        let (path, mut file) = (self.path(), self.file()?);
+        let mut hasher = Hasher::new();
+        let mut buffer = vec![0; 256 * 1024];
+        loop {
+            match at(&path, file.read(&mut buffer))? {
+                0 => break,
+                read => hasher.update(&buffer[..read]),
+            }
+        }
+        drop(file);
+        let (expected, actual) = (self.layer.digest(), hasher.finish());
+        if expected == actual {
+            return Ok(());
+        }
+        self.lease.store.discard(&expected)?;
+        Err(Error::DigestMismatch { expected, actual })
     }
 
-    /// The layer, for as long as the image is borrowed.
-    pub fn layer(&self) -> &'a Layer {
-        self.layer
+    /// Deletes the layer from the store, for example after unpacking it, and
+    /// tells whether it did.
+    ///
+    /// If another program uses the same layer, or another [`StoredImage`] does
+    /// that is not a clone of this one, then it stays, for them to delete.
+    /// Otherwise every image that has this layer loses it, and downloads it
+    /// again on its next pull.
+    pub fn delete_download(&self) -> Result<bool> {
+        let (store, digest) = (&self.lease.store, self.layer.digest());
+        let _store = lock(&store.own("store.lock"), true)?;
+        self.lease.locks().remove(&digest);
+        if store.in_use(&digest)? {
+            return Ok(false);
+        }
+        let path = self.path();
+        Ok(at(&path, found(fs::remove_file(&path)))?.is_some())
     }
 }
 
-impl Deref for StoredLayer<'_> {
+impl Deref for StoredLayer {
     type Target = Layer;
 
     fn deref(&self) -> &Layer {
-        self.layer
+        &self.layer
     }
 }

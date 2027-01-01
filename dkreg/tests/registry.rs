@@ -10,10 +10,14 @@
 
 mod fake;
 
-use std::io::Read;
+use std::{
+    io::Read,
+    sync::atomic::{AtomicUsize, Ordering},
+    time::{Duration, Instant},
+};
 
 use dkreg::{Credentials, Descriptor, Digest, Error, Manifest, Platform, media_type};
-use fake::Fake;
+use fake::{Fake, Range};
 use serde_json::json;
 
 fn big() -> Vec<u8> {
@@ -43,16 +47,16 @@ fn resolves_the_requested_windows_version() {
     let image = client
         .resolve(&name, &Platform::windows_amd64().build(26100))
         .unwrap();
-    assert_eq!(*image.digest(), new.digest);
-    assert_eq!(image.index_digest(), Some(&index));
+    assert_eq!(image.digest(), new.digest);
+    assert_eq!(image.index_digest(), Some(index));
     assert_eq!(image.layers().len(), 2);
-    assert_eq!(*image.layers()[0].digest(), Digest::of(b"base"));
-    assert_eq!(*image.layers()[1].diff_id(), Digest::of(b"tar of update"));
+    assert_eq!(image.layers()[0].digest(), Digest::of(b"base"));
+    assert_eq!(image.layers()[1].diff_id(), Digest::of(b"tar of update"));
 
     let image = client
         .resolve(&name, &Platform::windows_amd64().build(20348))
         .unwrap();
-    assert_eq!(*image.digest(), old.digest);
+    assert_eq!(image.digest(), old.digest);
 
     let error = client.resolve(&name, &Platform::linux_amd64()).unwrap_err();
     assert!(matches!(error, Error::NoMatchingPlatform { available, .. } if available.len() == 2));
@@ -64,10 +68,7 @@ fn resolves_a_tag_without_an_index() {
     let entry = fake.add_image(Some("1"), "10.0.26100.2", &[b"base"]);
     let (client, name) = (fake.client(), fake.name("a:1"));
     let image = client.resolve(&name, &Platform::windows_amd64()).unwrap();
-    assert_eq!(
-        (image.digest(), image.index_digest()),
-        (&entry.digest, None)
-    );
+    assert_eq!((image.digest(), image.index_digest()), (entry.digest, None));
 
     let error = client
         .resolve(&name, &Platform::windows_amd64().build(1))
@@ -97,9 +98,9 @@ fn exchanges_credentials_for_a_token() {
     client.catalog(&fake.address).unwrap();
 
     let error = fake.client().manifest(&name).unwrap_err();
-    assert!(matches!(error, Error::AccessDenied(_)), "{error:?}");
+    assert!(matches!(error, Error::AccessDenied { .. }), "{error:?}");
     let error = fake.client().open_blob(&name, &blob).unwrap_err();
-    assert!(matches!(error, Error::AccessDenied(_)), "{error:?}");
+    assert!(matches!(error, Error::AccessDenied { .. }), "{error:?}");
 
     // The token itself also works, and never reaches the storage host.
     let client = fake
@@ -157,16 +158,24 @@ fn resumes_broken_downloads() {
 }
 
 #[test]
-fn resumes_when_the_server_ignores_ranges() {
-    let fake = Fake::start();
-    let content = big();
-    let blob = fake.add_blob(&content);
-    {
-        let mut state = fake.state.lock().unwrap();
-        state.cut_downloads = 1;
-        state.ignore_range = true;
+fn resumes_when_the_server_cannot_send_a_part() {
+    for range in [
+        Range::Ignored,
+        Range::Mislabeled,
+        Range::Refused(400),
+        Range::Refused(416),
+        Range::Refused(501),
+    ] {
+        let fake = Fake::start();
+        let content = big();
+        let blob = fake.add_blob(&content);
+        {
+            let mut state = fake.state.lock().unwrap();
+            state.cut_downloads = 1;
+            state.range = range;
+        }
+        assert!(read(&fake, &blob).unwrap() == content);
     }
-    assert!(read(&fake, &blob).unwrap() == content);
 }
 
 #[test]
@@ -184,21 +193,28 @@ fn detects_wrong_content() {
         .insert(key.clone(), wrong.clone());
 
     let mut reader = fake.client().open_blob(&fake.name("a"), &blob).unwrap();
-    let error = Error::from(reader.read_to_end(&mut Vec::new()).unwrap_err());
+    let mut received = Vec::new();
+    let error = Error::from(reader.read_to_end(&mut received).unwrap_err());
     assert!(matches!(error, Error::DigestMismatch { .. }), "{error:?}");
+    assert!(
+        received.len() < content.len(),
+        "the last piece is held back"
+    );
     assert!(reader.read(&mut [0]).is_err(), "it must keep failing");
     assert_eq!(fake.state.lock().unwrap().storage.len(), 1, "no retry");
 
     // Too long and too short.
     wrong.push(0);
     fake.state.lock().unwrap().blobs.insert(key.clone(), wrong);
-    assert!(read(&fake, &blob).is_err());
+    let error = read(&fake, &blob).unwrap_err();
+    assert!(matches!(error, Error::InvalidResponse(_)), "{error:?}");
     fake.state
         .lock()
         .unwrap()
         .blobs
         .insert(key, content[..10].to_vec());
-    assert!(read(&fake, &blob).is_err());
+    let error = read(&fake, &blob).unwrap_err();
+    assert!(matches!(error, Error::DigestMismatch { .. }), "{error:?}");
 }
 
 #[test]
@@ -212,7 +228,7 @@ fn retries_only_temporary_failures() {
     }
     fake.state.lock().unwrap().fail_first = (6, 429);
     let error = fake.client().manifest(&name).unwrap_err();
-    assert!(matches!(error, Error::RateLimited(_)), "{error:?}");
+    assert!(matches!(error, Error::RateLimited { .. }), "{error:?}");
 
     fake.state.lock().unwrap().registry.clear();
     let error = fake.client().manifest(&fake.name("a:missing")).unwrap_err();
@@ -248,7 +264,8 @@ fn lists_every_page() {
     let client = fake.client();
     assert_eq!(client.tags(&fake.name("a")).unwrap(), ["1", "2", "3"]);
     assert_eq!(client.catalog(&fake.address).unwrap(), ["a", "b/c"]);
-    assert!(client.catalog("a.b/evil").is_err());
+    let error = client.catalog("a.b/evil").unwrap_err();
+    assert!(matches!(error, Error::InvalidReference { .. }), "{error:?}");
 }
 
 #[test]
@@ -279,4 +296,247 @@ fn debug_output_hides_secrets() {
         .credentials("c.d", Credentials::token("hunter3"));
     let text = format!("{builder:?}");
     assert!(text.contains("user") && !text.contains("hunter"), "{text}");
+}
+
+#[test]
+fn finish_checks_what_was_not_read() {
+    let fake = Fake::start();
+    let mut content = big();
+    let blob = fake.add_blob(&content);
+    let open = || {
+        let mut reader = fake.client().open_blob(&fake.name("a"), &blob).unwrap();
+        reader.read_exact(&mut [0; 10]).unwrap();
+        reader
+    };
+    open().finish().unwrap();
+    content[2_999_999] ^= 1;
+    let key = blob.digest.to_string();
+    fake.state.lock().unwrap().blobs.insert(key, content);
+    let error = open().finish().unwrap_err();
+    assert!(matches!(error, Error::DigestMismatch { .. }), "{error:?}");
+}
+
+#[test]
+fn tries_every_other_url() {
+    let fake = Fake::start();
+    let mut blob = Descriptor::new("t", Digest::of(b"foreign"), 7);
+    blob.urls = vec![
+        "ftp://127.0.0.1/x".into(),
+        "http://127.0.0.1:1/closed".into(),
+        "http://[".into(),
+        format!("http://{}/elsewhere", fake.storage),
+    ];
+    let error = fake.client().open_blob(&fake.name("a"), &blob);
+    assert!(matches!(error, Err(Error::NotFound(_) | Error::Network(_))));
+    let content = b"foreign".to_vec();
+    let mut state = fake.state.lock().unwrap();
+    state.blobs.insert("elsewhere".into(), content.clone());
+    drop(state);
+    assert_eq!(read(&fake, &blob).unwrap(), content);
+}
+
+#[test]
+fn credentials_stay_with_their_registry() {
+    let (ours, other) = (Fake::start(), Fake::start());
+    let client = dkreg::Client::builder()
+        .plain_http(&ours.address)
+        .plain_http(&other.address)
+        .credentials(&ours.address, Credentials::token("abc"))
+        .build()
+        .unwrap();
+    for fake in [&ours, &other] {
+        fake.add_image(Some("1"), "10.0.1.1", &[]);
+        client.manifest(&fake.name("a:1")).unwrap();
+    }
+    let sent = |fake: &Fake| fake.state.lock().unwrap().registry[0].authorization.clone();
+    assert_eq!(sent(&ours).as_deref(), Some("Bearer abc"));
+    assert_eq!(sent(&other), None);
+}
+
+#[test]
+fn uses_plain_http_only_where_allowed() {
+    let fake = Fake::start();
+    let client = dkreg::Client::builder().retries(0).build().unwrap();
+    let error = client.manifest(&fake.name("a:1")).unwrap_err();
+    assert!(matches!(error, Error::Network(_)), "{error:?}");
+    assert!(fake.state.lock().unwrap().registry.is_empty());
+}
+
+#[test]
+fn another_token_service_needs_permission_to_get_credentials() {
+    static REQUESTS: AtomicUsize = AtomicUsize::new(0);
+    // It has no certificate, so the connection fails, but only after it was made.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let service = format!("https://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for _ in listener.incoming() {
+            REQUESTS.fetch_add(1, Ordering::Relaxed);
+        }
+    });
+    let fake = Fake::start();
+    {
+        let mut state = fake.state.lock().unwrap();
+        state.token = Some("abc".into());
+        state.realm = Some(format!("{service}/jwt/auth"));
+    }
+    let name = fake.name("a:1");
+    let login = Credentials::basic("user", "pass");
+    let builder = || {
+        let builder = fake.builder().retries(0);
+        builder.credentials(&fake.address, login.clone())
+    };
+
+    let error = builder().build().unwrap().manifest(&name).unwrap_err();
+    let text = error.to_string();
+    assert!(
+        matches!(error, Error::UntrustedTokenService { .. }),
+        "{error:?}"
+    );
+    assert!(
+        text.contains(&service) && text.contains(&fake.address),
+        "{text}"
+    );
+    assert_eq!(REQUESTS.load(Ordering::Relaxed), 0);
+
+    let allowed = builder().token_service(&fake.address, &service);
+    let error = allowed.build().unwrap().manifest(&name).unwrap_err();
+    assert!(matches!(error, Error::Network(_)), "{error:?}");
+    assert!(REQUESTS.load(Ordering::Relaxed) > 0);
+
+    // Without credentials there is nothing to protect.
+    REQUESTS.store(0, Ordering::Relaxed);
+    let anonymous = fake.builder().retries(0).build().unwrap();
+    let error = anonymous.manifest(&name).unwrap_err();
+    assert!(matches!(error, Error::Network(_)), "{error:?}");
+    assert!(REQUESTS.load(Ordering::Relaxed) > 0);
+
+    // But never over plain HTTP.
+    fake.state.lock().unwrap().realm = Some("http://127.0.0.1:1/token".into());
+    let error = fake.client().manifest(&name).unwrap_err();
+    assert!(
+        matches!(error, Error::UntrustedTokenService { .. }),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn refuses_endless_answers() {
+    let fake = Fake::start();
+    let huge = vec![b' '; 40 * 1024 * 1024];
+    let mut state = fake.state.lock().unwrap();
+    state.answers.insert("/manifests/1", (200, huge.clone()));
+    state.answers.insert("/manifests/2", (400, huge));
+    drop(state);
+    for tag in ["a:1", "a:2"] {
+        let error = fake.client().manifest(&fake.name(tag)).unwrap_err();
+        assert!(matches!(error, Error::InvalidResponse(_)), "{error:?}");
+    }
+}
+
+#[test]
+fn errors_say_what_the_registry_said() {
+    let fake = Fake::start();
+    let said = |status, body: &str| {
+        let mut state = fake.state.lock().unwrap();
+        state.answers.insert("/manifests/1", (status, body.into()));
+        drop(state);
+        let client = fake.builder().retries(0).build().unwrap();
+        client.manifest(&fake.name("a:1")).unwrap_err().to_string()
+    };
+    let json = |message| json!({"errors": [{"code": "X", "message": message}]}).to_string();
+    let text = said(403, &json("pay first"));
+    assert!(
+        text.starts_with("access denied to ") && text.ends_with(": pay first"),
+        "{text}"
+    );
+    let text = said(429, &json("slow down"));
+    assert!(
+        text.starts_with("rate limited ") && text.ends_with(": slow down"),
+        "{text}"
+    );
+    let text = said(200, "<html>sign in</html>");
+    assert!(text.starts_with("invalid manifest: "), "{text}");
+}
+
+#[test]
+fn a_missing_token_service_is_not_a_missing_image() {
+    let fake = Fake::start();
+    {
+        let mut state = fake.state.lock().unwrap();
+        state.token = Some("abc".into());
+        state
+            .answers
+            .insert("/token", (404, b"nothing here".into()));
+    }
+    let error = fake.client().manifest(&fake.name("a:1")).unwrap_err();
+    assert!(
+        matches!(error, Error::Registry { status: 404, .. }),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn lists_leave_out_what_cannot_be_a_name() {
+    let fake = Fake::start();
+    let mut state = fake.state.lock().unwrap();
+    let tags = json!({"name": "a", "tags": ["1", "\u{1b}[2J", "", "a b"]}).to_string();
+    state.answers.insert("/a/tags/list", (200, tags.into()));
+    let tags = json!({"name": "b", "tags": null}).to_string();
+    state.answers.insert("/b/tags/list", (200, tags.into()));
+    let catalog = json!({"repositories": ["a/b", "../x", "A"]}).to_string();
+    state.answers.insert("/_catalog", (200, catalog.into()));
+    drop(state);
+    let client = fake.client();
+    assert_eq!(client.tags(&fake.name("a")).unwrap(), ["1"]);
+    assert!(client.tags(&fake.name("b")).unwrap().is_empty());
+    assert_eq!(client.catalog(&fake.address).unwrap(), ["a/b"]);
+}
+
+#[test]
+fn the_builder_refuses_what_is_not_a_registry() {
+    let builder = dkreg::Client::builder;
+    let token = || Credentials::token("x");
+    for builder in [
+        builder().credentials("https://a.b", token()),
+        builder().credentials("a.b/c", token()),
+        builder().plain_http("http://localhost:5000"),
+        builder().token_service("a.b", "http://a.b"),
+        builder().token_service("a.b", "auth.a.b"),
+        builder().token_service("a.b/c", "https://a.b"),
+    ] {
+        let error = builder.build().unwrap_err();
+        assert!(matches!(error, Error::InvalidReference { .. }), "{error:?}");
+    }
+    // Times that overflow somewhere below.
+    let client = builder().timeout(Duration::MAX).retry_delay(Duration::MAX);
+    client.build().unwrap();
+}
+
+#[test]
+fn registry_names_ignore_case() {
+    let fake = Fake::start();
+    fake.add_image(Some("1"), "10.0.1.1", &[]);
+    let port = fake.address.rsplit(':').next().unwrap();
+    let client = dkreg::Client::builder()
+        .plain_http(&format!("LOCALHOST:{port}"))
+        .credentials(&format!("LocalHost:{port}"), Credentials::token("abc"))
+        .build()
+        .unwrap();
+    let name = format!("localhost:{port}/a:1").parse().unwrap();
+    client.manifest(&name).unwrap();
+    let state = fake.state.lock().unwrap();
+    assert!(state.registry[0].authorization.is_some());
+}
+
+#[test]
+fn gives_up_early_if_nobody_listens() {
+    let client = dkreg::Client::builder()
+        .plain_http("127.0.0.1:1")
+        .retry_delay(Duration::from_millis(500));
+    let start = Instant::now();
+    let name = "127.0.0.1:1/a".parse().unwrap();
+    client.build().unwrap().manifest(&name).unwrap_err();
+    // Two waits take 1.5 seconds and five take 15.5. Windows also needs two
+    // seconds to notice that a port is closed.
+    assert!(start.elapsed() < Duration::from_secs(12));
 }

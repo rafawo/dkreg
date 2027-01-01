@@ -23,6 +23,18 @@ use std::{
 use dkreg::{Client, ClientBuilder, Descriptor, Digest, ImageRef, media_type};
 use serde_json::json;
 
+/// What the storage host does if it is asked for a part.
+#[derive(Clone, Copy, Default)]
+pub enum Range {
+    #[default]
+    Works,
+    /// Sends everything.
+    Ignored,
+    /// Sends everything, and says that it is a part.
+    Mislabeled,
+    Refused(u16),
+}
+
 pub struct Request {
     pub path: String,
     pub authorization: Option<String>,
@@ -41,7 +53,13 @@ pub struct State {
     pub fail_first: (usize, u16),
     /// Close this many blob downloads halfway.
     pub cut_downloads: usize,
-    pub ignore_range: bool,
+    pub range: Range,
+    /// Send half of this blob and the rest after this time.
+    pub stall: Option<(Digest, Duration)>,
+    /// Where the token service is, if not here.
+    pub realm: Option<String>,
+    /// Instead of what the registry would answer for a path that ends like this.
+    pub answers: HashMap<&'static str, (u16, Vec<u8>)>,
     pub registry: Vec<Request>,
     pub storage: Vec<Request>,
 }
@@ -58,6 +76,8 @@ struct Reply {
     body: Vec<u8>,
     /// Send only this much of the body.
     cut: Option<usize>,
+    /// Or send that much first, and the rest after this time.
+    stall: Option<Duration>,
 }
 
 fn reply(status: u16, body: impl Into<Vec<u8>>) -> Reply {
@@ -66,6 +86,7 @@ fn reply(status: u16, body: impl Into<Vec<u8>>) -> Reply {
         headers: Vec::new(),
         body: body.into(),
         cut: None,
+        stall: None,
     }
 }
 
@@ -112,7 +133,12 @@ fn answer(mut stream: TcpStream, handler: &dyn Fn(Request) -> Reply) -> Option<(
     }
     stream.write_all((head + "\r\n").as_bytes()).ok()?;
     let sent = reply.cut.unwrap_or(reply.body.len());
-    stream.write_all(&reply.body[..sent]).ok()
+    stream.write_all(&reply.body[..sent]).ok()?;
+    if let Some(time) = reply.stall {
+        std::thread::sleep(time);
+        stream.write_all(&reply.body[sent..]).ok()?;
+    }
+    Some(())
 }
 
 impl Fake {
@@ -204,6 +230,12 @@ fn registry(state: &mut State, request: &Request, storage: &str) -> Reply {
         state.fail_first.0 -= 1;
         return error(state.fail_first.1);
     }
+    let path = request.path.split('?').next().unwrap();
+    for (end, (status, body)) in &state.answers {
+        if path.ends_with(end) {
+            return reply(*status, body.clone());
+        }
+    }
     let address = String::from_utf8(state.blobs["address"].clone()).unwrap();
     if request.path.starts_with("/token") {
         return if state.login.is_none() || state.login == request.authorization {
@@ -216,12 +248,13 @@ fn registry(state: &mut State, request: &Request, storage: &str) -> Reply {
     if let Some(token) = &state.token {
         if request.authorization.as_ref() != Some(&format!("Bearer {token}")) {
             let mut reply = error(401);
-            let challenge = format!(r#"Bearer realm="http://{address}/token",service="fake""#);
+            let realm = state.realm.clone();
+            let realm = realm.unwrap_or_else(|| format!("http://{address}/token"));
+            let challenge = format!(r#"Bearer realm="{realm}",service="fake""#);
             reply.headers.push(("WWW-Authenticate", challenge));
             return reply;
         }
     }
-    let path = request.path.split('?').next().unwrap();
     if path == "/v2/_catalog" {
         return reply(200, r#"{"repositories":["a","b/c"]}"#);
     }
@@ -256,13 +289,19 @@ fn storage(state: &mut State, request: &Request) -> Reply {
     let Some(body) = state.blobs.get(digest) else {
         return error(404);
     };
-    let start = request.range.as_ref().filter(|_| !state.ignore_range);
+    let start = request.range.as_ref();
     let start = start.map(|r| {
         r["bytes=".len()..]
             .trim_end_matches('-')
             .parse::<usize>()
             .unwrap()
     });
+    let start = match (start, state.range) {
+        (Some(_), Range::Mislabeled) => return reply(206, body.clone()),
+        (Some(_), Range::Refused(status)) => return error(status),
+        (Some(_), Range::Ignored) => None,
+        (start, _) => start,
+    };
     let mut reply = match start {
         None => reply(200, body.clone()),
         Some(start) if start < body.len() => reply(206, &body[start..]),
@@ -275,6 +314,12 @@ fn storage(state: &mut State, request: &Request) -> Reply {
     if state.cut_downloads > 0 {
         state.cut_downloads -= 1;
         reply.cut = Some(reply.body.len() / 2);
+    }
+    if let Some((stalled, time)) = &state.stall {
+        if digest == stalled.to_string() {
+            reply.cut = Some(reply.body.len() / 2);
+            reply.stall = Some(*time);
+        }
     }
     reply
 }

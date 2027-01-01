@@ -9,33 +9,41 @@
 use std::{
     fmt, fs,
     fs::File,
-    io::{self, Read, Write},
+    io::{Read, Write},
+    panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     sync::{
-        Mutex,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
+    time::Duration,
 };
 
 use crate::{
     Client, Descriptor, Error, Hasher, ImageRef, ImageStore, Layer, Platform, Result, StoredImage,
+    store::{Lease, at, blobs},
 };
 
 /// What is happening to a layer during a [`Pull`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum LayerProgress {
+    /// The layer is going to be looked at. Every layer that is not skipped
+    /// reports this before any download starts.
+    Queued,
     /// The layer was already in the store.
     AlreadyStored,
     /// [`Pull::skip_layers`] asked not to download the layer.
     Skipped,
+    /// Another pull, maybe of another program, is downloading the layer.
+    Waiting,
     /// This many bytes are on disk, out of the size in the layer's descriptor.
     Downloading(u64),
     /// The layer is complete and verified.
     Done,
 }
 
-type Skip<'a> = Box<dyn Fn(&Layer) -> bool + Sync + 'a>;
-type Report<'a> = Box<dyn Fn(&Layer, LayerProgress) + Sync + 'a>;
+type Skip<'a> = Box<dyn Fn(&Layer) -> bool + Send + Sync + 'a>;
+type Report<'a> = Box<dyn Fn(&Layer, LayerProgress) + Send + Sync + 'a>;
 
 /// A download into an [`ImageStore`], started by [`Client::pull`].
 #[must_use = "a pull starts when `to` is called"]
@@ -46,6 +54,7 @@ pub struct Pull<'a> {
     skip: Skip<'a>,
     report: Report<'a>,
     parallel: usize,
+    cancelled: Option<Arc<AtomicBool>>,
 }
 
 impl Client {
@@ -78,6 +87,7 @@ impl Client {
             skip: Box::new(|_| false),
             report: Box::new(|_, _| ()),
             parallel: 3,
+            cancelled: None,
         }
     }
 }
@@ -91,13 +101,13 @@ impl<'a> Pull<'a> {
 
     /// Doesn't download the layers for which `skip` returns true, for example
     /// because a layer with the same [`Layer::chain_id`] is unpacked already.
-    pub fn skip_layers(mut self, skip: impl Fn(&Layer) -> bool + Sync + 'a) -> Self {
+    pub fn skip_layers(mut self, skip: impl Fn(&Layer) -> bool + Send + Sync + 'a) -> Self {
         self.skip = Box::new(skip);
         self
     }
 
     /// Calls `report` as layers make progress, from several threads.
-    pub fn progress(mut self, report: impl Fn(&Layer, LayerProgress) + Sync + 'a) -> Self {
+    pub fn progress(mut self, report: impl Fn(&Layer, LayerProgress) + Send + Sync + 'a) -> Self {
         self.report = Box::new(report);
         self
     }
@@ -108,62 +118,71 @@ impl<'a> Pull<'a> {
         self
     }
 
+    /// Gives up with [`Error::Cancelled`] soon after `flag` becomes true. What
+    /// was downloaded by then is kept for the next pull.
+    pub fn cancel_on(mut self, flag: Arc<AtomicBool>) -> Self {
+        self.cancelled = Some(flag);
+        self
+    }
+
     /// Downloads what `store` doesn't have yet, and lists the image there once
     /// it is complete.
     ///
     /// If this fails or the program stops, the next pull of the same layers
     /// continues where this one ended.
     pub fn to(self, store: &ImageStore) -> Result<StoredImage> {
-        let _blobs = store.lock_blobs()?;
-        let (raw, image) = self
-            .client
-            .resolve_with(self.name, &self.platform, Some(store))?;
+        let client = self.client.stoppable(self.cancelled.clone());
+        let lease = Lease::new(store);
+        let (raw, image) = client.resolve_with(self.name, &self.platform, Some(&lease))?;
+        lease.hold(blobs(&image))?;
 
-        let layers = image.layers();
+        let mut layers = Vec::new();
+        for layer in image.layers() {
+            if (self.skip)(layer) {
+                (self.report)(layer, LayerProgress::Skipped);
+            } else {
+                (self.report)(layer, LayerProgress::Queued);
+                layers.push(layer);
+            }
+        }
         let next = AtomicUsize::new(0);
-        let stop = AtomicBool::new(false);
+        // The first error, or the panic of a callback.
         let failure = Mutex::new(None);
         std::thread::scope(|scope| {
             for _ in 0..self.parallel.min(layers.len()) {
                 scope.spawn(|| {
-                    while !stop.load(Ordering::Relaxed) {
+                    while !client.stop.is_set() {
                         let Some(layer) = layers.get(next.fetch_add(1, Ordering::Relaxed)) else {
                             break;
                         };
-                        if let Err(error) = self.layer(layer, store, &stop) {
-                            stop.store(true, Ordering::Relaxed);
-                            // Keep the first error, which stopped the others.
+                        let layer = || self.layer(&client, layer, &lease);
+                        let result = catch_unwind(AssertUnwindSafe(layer));
+                        if !matches!(result, Ok(Ok(()))) {
                             let mut failure = failure.lock().unwrap_or_else(|e| e.into_inner());
-                            failure.get_or_insert(error);
+                            failure.get_or_insert(result);
+                            // Only now, as it makes the other downloads fail.
+                            client.stop.set();
                         }
                     }
                 });
             }
         });
-        if let Some(error) = failure.into_inner().unwrap_or_else(|e| e.into_inner()) {
-            return Err(error);
+        match failure.into_inner().unwrap_or_else(|e| e.into_inner()) {
+            Some(Ok(result)) => result?,
+            Some(Err(panic)) => resume_unwind(panic),
+            None => client.stop.check()?,
         }
-        store.add(self.name, &raw, image)
+        store.add(self.name, &self.platform, &raw, image, lease)
     }
 
-    fn layer(&self, layer: &Layer, store: &ImageStore, stop: &AtomicBool) -> Result<()> {
-        if (self.skip)(layer) {
-            (self.report)(layer, LayerProgress::Skipped);
-            return Ok(());
-        }
-        let progress = |bytes| {
-            (self.report)(layer, LayerProgress::Downloading(bytes));
-            !stop.load(Ordering::Relaxed)
-        };
-        let downloaded = download(self.client, self.name, layer.descriptor(), store, &progress)?;
-        (self.report)(
-            layer,
-            if downloaded {
-                LayerProgress::Done
-            } else {
-                LayerProgress::AlreadyStored
-            },
-        );
+    fn layer(&self, client: &Client, layer: &Layer, lease: &Lease) -> Result<()> {
+        let report = |progress| (self.report)(layer, progress);
+        let downloaded = download(client, self.name, layer.descriptor(), lease, &report)?;
+        report(if downloaded {
+            LayerProgress::Done
+        } else {
+            LayerProgress::AlreadyStored
+        });
         Ok(())
     }
 }
@@ -177,28 +196,40 @@ impl fmt::Debug for Pull<'_> {
     }
 }
 
-/// Puts a blob in the store and tells whether it had to be downloaded.
-/// `progress` returns false to give up.
+/// Puts a blob in the store, which `lease` must hold, and tells whether it had
+/// to be downloaded.
 pub(crate) fn download(
     client: &Client,
     name: &ImageRef,
     blob: &Descriptor,
-    store: &ImageStore,
-    progress: &dyn Fn(u64) -> bool,
+    lease: &Lease,
+    report: &dyn Fn(LayerProgress),
 ) -> Result<bool> {
+    let store = &lease.store;
+    let mut waiting = false;
+    let _lock = loop {
+        if store.has(blob)? {
+            return Ok(false);
+        }
+        if let Some(lock) = store.lock_download(&blob.digest)? {
+            break lock;
+        }
+        if !waiting {
+            report(LayerProgress::Waiting);
+            waiting = true;
+        }
+        client.stop.sleep(Duration::from_millis(50))?;
+    };
+    // It may have arrived just before we got the lock.
     if store.has(blob)? {
         return Ok(false);
     }
-    // Wait for anyone who is downloading it, and then look again.
-    let _lock = store.lock_blob(&blob.digest)?;
-    if store.has(blob)? {
-        return Ok(false);
-    }
-    let resumed = fs::metadata(store.partial_path(&blob.digest)).is_ok_and(|m| m.len() > 0);
-    match fetch(client, name, blob, store, progress) {
+    let path = store.partial_path(&blob.digest);
+    let resumed = fs::metadata(&path).is_ok_and(|m| m.len() > 0);
+    match fetch(client, name, blob, store, report) {
         // The leftover of an earlier download may be what is wrong.
-        Err(Error::DigestMismatch { .. }) if resumed => {
-            fetch(client, name, blob, store, progress)?;
+        Err(Error::DigestMismatch { .. } | Error::InvalidResponse(_)) if resumed => {
+            fetch(client, name, blob, store, report)?;
         }
         result => result?,
     }
@@ -210,25 +241,27 @@ fn fetch(
     name: &ImageRef,
     blob: &Descriptor,
     store: &ImageStore,
-    progress: &dyn Fn(u64) -> bool,
+    report: &dyn Fn(LayerProgress),
 ) -> Result<()> {
     let path = store.partial_path(&blob.digest);
-    let mut file = File::options()
+    let file = File::options()
         .create(true)
         .read(true)
         // Not `append`, which on Windows gives no right to shorten the file.
         .write(true)
         .truncate(false)
-        .open(&path)?;
-    if file.metadata()?.len() > blob.size {
-        file.set_len(0)?;
+        .open(&path);
+    let mut file = at(&path, file)?;
+    if at(&path, file.metadata())?.len() > blob.size {
+        at(&path, file.set_len(0))?;
     }
     let mut buffer = vec![0; 256 * 1024];
     let mut hasher = Hasher::new();
     let mut size = 0;
     // Hash what is there, which also moves to the end to continue writing.
     loop {
-        let read = file.read(&mut buffer)?;
+        client.stop.check()?;
+        let read = at(&path, file.read(&mut buffer))?;
         if read == 0 {
             break;
         }
@@ -237,28 +270,30 @@ fn fetch(
     }
 
     let result = (|| {
+        report(LayerProgress::Downloading(size));
         let mut reader = client.open_blob_at(name, blob, size, hasher)?;
         loop {
-            if !progress(size) {
-                return Err(Error::Io(io::ErrorKind::Interrupted.into()));
-            }
             let read = reader.read(&mut buffer)?;
             if read == 0 {
                 return Ok(());
             }
-            file.write_all(&buffer[..read])?;
+            at(&path, file.write_all(&buffer[..read]))?;
             size += read as u64;
+            report(LayerProgress::Downloading(size));
+            client.stop.check()?;
         }
     })();
     if let Err(error) = result {
         drop(file);
-        if matches!(error, Error::DigestMismatch { .. }) {
-            fs::remove_file(&path)?;
+        if matches!(
+            error,
+            Error::DigestMismatch { .. } | Error::InvalidResponse(_)
+        ) {
+            at(&path, fs::remove_file(&path))?;
         }
         return Err(error);
     }
-    file.sync_all()?;
+    at(&path, file.sync_all())?;
     drop(file);
-    fs::rename(&path, store.blob_path(&blob.digest))?;
-    Ok(())
+    at(&path, fs::rename(&path, store.blob_path(&blob.digest)))
 }

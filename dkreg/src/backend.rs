@@ -15,26 +15,36 @@ mod oci;
 
 use std::{collections::HashMap, time::Duration};
 
-use crate::{Credentials, Descriptor, ImageRef, Result};
+use crate::{Credentials, Descriptor, ImageRef, Result, client::Stop};
 
-pub(crate) use oci::OciBackend;
+pub(crate) use oci::{OciBackend, unreachable};
 
+/// The registries in here are canonical names.
 pub(crate) struct Config {
     pub credentials: HashMap<String, Credentials>,
+    /// The origins that may get the credentials of a registry, next to itself.
+    pub token_services: HashMap<String, Vec<String>>,
     pub plain_http: Vec<String>,
     pub timeout: Duration,
 }
 
+/// Every call gives up with `Cancelled` when `stop` is set.
 pub(crate) trait Backend: Send + Sync {
     /// The manifest exactly as the registry sent it.
-    fn manifest(&self, image: &ImageRef) -> Result<Vec<u8>>;
+    fn manifest(&self, image: &ImageRef, stop: &Stop) -> Result<Vec<u8>>;
 
     /// A blob from byte `offset` on. The caller checks the digest.
-    fn blob(&self, image: &ImageRef, blob: &Descriptor, offset: u64) -> Result<Box<dyn Chunks>>;
+    fn blob(
+        &self,
+        image: &ImageRef,
+        blob: &Descriptor,
+        offset: u64,
+        stop: &Stop,
+    ) -> Result<Box<dyn Chunks>>;
 
-    fn tags(&self, image: &ImageRef) -> Result<Vec<String>>;
+    fn tags(&self, image: &ImageRef, stop: &Stop) -> Result<Vec<String>>;
 
-    fn catalog(&self, registry: &str) -> Result<Vec<String>>;
+    fn catalog(&self, registry: &str, stop: &Stop) -> Result<Vec<String>>;
 }
 
 /// The body of a blob, piece by piece.
