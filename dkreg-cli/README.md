@@ -41,7 +41,7 @@ By default `pull` looks for the platform of this computer. On Windows it takes t
 
 ## Using the layers
 
-`pull` and `images` print JSON with `--json`, including the path, digest, `diffId` and `chainId` of each layer, base layer first. Layers are stored as the registry sends them, usually as `.tar.gz`.
+`pull` and `images` print JSON with `--json`, including the path, digest, `diffId` and `chainId` of each layer, base layer first. The path is `null` if the download was deleted or never needed. Layers are stored as the registry sends them, usually as `.tar.gz`.
 
 The store is an [OCI image layout](https://github.com/opencontainers/image-spec/blob/main/image-layout.md) that other programs using the [dkreg library](https://crates.io/crates/dkreg) share. Choose another folder with `--store` or `DKREG_STORE`.
 
@@ -63,13 +63,13 @@ Layers that are compressed with zstd can't be unpacked.
 
 Each layer is unpacked once, however many images share it, and isn't downloaded again even if its download was deleted. Don't rename the folders, because layers refer to each other by folder name.
 
-The folders are in `layers` inside the store, or where `--layers` or `DKREG_LAYERS` says. To delete the ones that no image uses, run `dkreg rm <image>` and then `dkreg prune --extracted`, once no container uses them. That only deletes layers that `dkreg` unpacked and that no other image store uses, so the folder can be shared with other programs. `--max-size` and the freed bytes don't include unpacked layers.
+The folders are in `layers` inside the store, or where `--layers` or `DKREG_LAYERS` says. To delete the ones that no image uses, run `dkreg rm <image>` and then `dkreg prune --extracted`, once no container uses them. That only deletes layers that `dkreg` unpacked and that no other image store of `dkreg` uses. Give programs that unpack layers through the hcs-rs library a folder of their own, because `dkreg` can't know which of its layers they use. `--max-size` and the freed bytes don't include unpacked layers.
 
 ## Signing in
 
 Set `DKREG_USER` and `DKREG_PASSWORD`, or `DKREG_TOKEN` for a bearer token. They are sent only to the registry in the command and its token service. If they are set for every command, also set `DKREG_REGISTRY` to the registry they are for, so that no other one gets them.
 
-If the token service is on another host, `dkreg` refuses to send the password there and tells you the address. Add `--token-service` with it if you trust it. The ones of Docker Hub and GitLab.com are known.
+If the token service is on another host, `dkreg` refuses to send the password there and tells you the address. Add `--token-service` with it if you trust it. It has to use `https`. The ones of Docker Hub and GitLab.com are known.
 
 `--plain-http` allows a local registry without TLS.
 

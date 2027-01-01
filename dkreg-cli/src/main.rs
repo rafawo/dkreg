@@ -18,6 +18,7 @@ mod size;
 use std::{
     ffi::OsString,
     io::{IsTerminal, Write},
+    path::PathBuf,
     process::ExitCode,
 };
 
@@ -190,17 +191,24 @@ fn parse_platform(text: &str) -> std::result::Result<Platform, String> {
     }
 }
 
+/// A folder from a variable. An empty one is as good as none, but not an empty
+/// option, where it is more likely that a script forgot something.
+fn folder_in(variable: &str) -> Option<PathBuf> {
+    let folder = std::env::var_os(variable);
+    folder.filter(|folder| !folder.is_empty()).map(Into::into)
+}
+
 #[derive(Args)]
 struct StoreArgs {
-    /// The folder of the store [default: the user's shared store]
-    #[arg(long, env = "DKREG_STORE", value_name = "FOLDER")]
-    store: Option<OsString>,
+    /// The folder of the store [env: DKREG_STORE] [default: the user's shared
+    /// store]
+    #[arg(long, value_name = "FOLDER")]
+    store: Option<PathBuf>,
 }
 
 impl StoreArgs {
     fn open(self) -> Result<ImageStore> {
-        // An empty variable is as good as none.
-        match self.store.filter(|folder| !folder.is_empty()) {
+        match self.store.or_else(|| folder_in("DKREG_STORE")) {
             Some(folder) => ImageStore::open(folder),
             None => ImageStore::open_default(),
         }
@@ -210,16 +218,16 @@ impl StoreArgs {
 #[cfg(windows)]
 #[derive(Args)]
 struct LayersArgs {
-    /// The folder of the unpacked layers [default: `layers` in the store]
-    #[arg(long, env = "DKREG_LAYERS", value_name = "FOLDER")]
-    layers: Option<OsString>,
+    /// The folder of the unpacked layers [env: DKREG_LAYERS] [default: `layers`
+    /// in the store]
+    #[arg(long, value_name = "FOLDER")]
+    layers: Option<PathBuf>,
 }
 
 #[cfg(windows)]
 impl LayersArgs {
     fn open(self, store: &ImageStore) -> Result<hcs_rs::layers::LayerStore> {
-        let folder = self.layers.filter(|folder| !folder.is_empty());
-        let folder = folder.map(std::path::PathBuf::from);
+        let folder = self.layers.or_else(|| folder_in("DKREG_LAYERS"));
         let folder = folder.unwrap_or_else(|| store.folder().join("layers"));
         extract::open(&folder)
     }
@@ -287,11 +295,16 @@ fn credentials(
         }
     };
     if let Some(only) = variable("DKREG_REGISTRY")? {
-        // Parsed as part of a name, which knows that Docker Hub has several.
-        let same = |registry| {
-            format!("{registry}/a")
-                .parse()
-                .map(|n: ImageRef| n.registry().to_owned())
+        // Parsed as part of a name, which knows that Docker Hub has several. But
+        // a name like `harbor/a` is on Docker Hub, and `harbor` is not.
+        let same = |registry: &str| -> Result<String> {
+            let name: ImageRef = format!("{registry}/a").parse()?;
+            let is_host = registry.contains(['.', ':']) || registry == "localhost";
+            Ok(if is_host {
+                name.registry().to_owned()
+            } else {
+                registry.to_ascii_lowercase()
+            })
         };
         if same(only.as_str())? != same(registry)? {
             return Ok(None);
@@ -307,10 +320,12 @@ fn main() -> ExitCode {
         Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
         Err(error) => {
             note(format_args!("error: {error}"));
-            if let Error::UntrustedTokenService { .. } = error {
-                note(format_args!(
-                    "  if you trust that server, add --token-service with its address"
-                ));
+            if let Error::UntrustedTokenService { service, .. } = &error {
+                note(if service.starts_with("https://") {
+                    format_args!("  if you trust that server, add --token-service with its address")
+                } else {
+                    format_args!("  only an https:// server can be allowed")
+                });
             }
             let mut source = std::error::Error::source(&error);
             while let Some(error) = source {
@@ -426,7 +441,13 @@ fn run(command: Command) -> Result<()> {
             options,
         } => print_list(&options.client(&registry)?.catalog(&registry)?, json),
         Command::Images { json, store } => {
-            let images = store.open()?.images()?;
+            let store = store.open()?;
+            for image in store.damaged_images()? {
+                note(format_args!(
+                    "{image} is damaged; pull it again to repair it"
+                ));
+            }
+            let images = store.images()?;
             if json {
                 let images = images.iter().map(describe).collect::<Result<Vec<_>>>()?;
                 return print_json(&images.into());
@@ -447,17 +468,29 @@ fn run(command: Command) -> Result<()> {
             let store = store.open()?;
             // Do all the work before printing, which can fail.
             let (mut removed, mut missing) = (String::new(), Vec::new());
+            // Whether it is the same image to the store.
+            let same = |a: &ImageRef, b: &ImageRef| {
+                let tag = |image: &ImageRef| image.tag().map(str::to_owned);
+                (a.registry(), a.repository(), a.digest())
+                    == (b.registry(), b.repository(), b.digest())
+                    && (a.digest().is_some() || tag(a) == tag(b))
+            };
+            let mut failed: Result<()> = Ok(());
             for (index, image) in images.iter().enumerate() {
-                if images[..index].contains(image) {
+                if images[..index].iter().any(|other| same(other, image)) {
                     continue;
                 }
-                if store.remove(image)? {
-                    removed += &format!("removed {image}\n");
-                } else {
-                    missing.push(image.to_string());
+                match store.remove(image) {
+                    Ok(true) => removed += &format!("removed {image}\n"),
+                    Ok(false) => missing.push(image.to_string()),
+                    Err(error) => {
+                        failed = Err(error);
+                        break;
+                    }
                 }
             }
             let printed = print(format_args!("{removed}"));
+            failed?;
             if !missing.is_empty() {
                 let missing = missing.join(", ");
                 return Err(Error::NotFound(format!("{missing} in the store")));
@@ -484,15 +517,25 @@ fn run(command: Command) -> Result<()> {
             }
             #[cfg_attr(not(windows), allow(unused_mut))]
             let mut failures = pruned.kept.len();
+            #[cfg_attr(not(windows), allow(unused_mut))]
+            let mut failed: Result<()> = Ok(());
             #[cfg(windows)]
             if extracted {
-                let layers = layers.open(&store)?;
-                let claims = claims::Claims::to_prune(layers.root(), store.folder())?;
-                let (removed, kept) = extract::prune(&store, &layers, &claims)?;
-                text += &removed;
-                failures += kept;
+                let prune = || {
+                    let layers = layers.open(&store)?;
+                    let claims = claims::Claims::to_prune(layers.root(), store.folder())?;
+                    extract::prune(&store, &layers, &claims)
+                };
+                match prune() {
+                    Ok((removed, kept)) => {
+                        text += &removed;
+                        failures += kept;
+                    }
+                    Err(error) => failed = Err(error),
+                }
             }
             let printed = print(format_args!("{text}freed {}\n", human(pruned.freed)));
+            failed?;
             if failures > 0 {
                 return Err(other(format!(
                     "{failures} files or layers could not be deleted"
@@ -513,7 +556,15 @@ fn print_list(items: &[String], json: bool) -> Result<()> {
 }
 
 fn print_json(value: &serde_json::Value) -> Result<()> {
-    print(format_args!("{value:#}\n"))
+    // JSON allows some control characters that terminals react to.
+    let mut text = String::new();
+    for c in format!("{value:#}\n").chars() {
+        match c {
+            '\u{7f}'..='\u{9f}' => text += &format!("\\u{:04x}", u32::from(c)),
+            c => text.push(c),
+        }
+    }
+    print(format_args!("{text}"))
 }
 
 fn describe(image: &StoredImage) -> Result<serde_json::Value> {
@@ -592,5 +643,6 @@ mod tests {
         assert!(only("index.docker.io").unwrap().is_some());
         assert!(only("ghcr.io").unwrap().is_none());
         assert!(only("https://ghcr.io").is_err());
+        assert!(only("harbor").unwrap().is_none());
     }
 }

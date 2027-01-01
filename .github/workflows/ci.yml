@@ -53,14 +53,14 @@ jobs:
       - run: cargo clippy -p dkreg --all-targets --no-default-features -- -D warnings
       - run: cargo clippy --all-targets --target x86_64-pc-windows-msvc -- -D warnings
       # The types of other crates only become links if their documentation exists.
-      - run: cargo doc -p oci-client -p oci-spec -p reqwest -p tokio --no-deps
+      - run: cargo doc -p oci-client -p oci-spec -p reqwest -p tokio -p http -p http-body-util -p futures-util -p tower --no-deps
       - run: cargo doc -p dkreg --no-deps
         env:
           RUSTDOCFLAGS: -D warnings
       - name: No type of the HTTP crates in the public API
         run: |
           test -d target/doc/oci_client
-          if grep -rlE "/(oci_client|oci_spec|reqwest|tokio)/" target/doc/dkreg/; then
+          if grep -rlE "/(oci_client|oci_spec|reqwest|tokio|http|http_body_util|futures_util|futures_core|tower)/" target/doc/dkreg/; then
             echo "types of other crates appear in the public documentation" >&2
             exit 1
           fi

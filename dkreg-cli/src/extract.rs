@@ -9,9 +9,14 @@
 //! Unpacks Windows layers through hcs-rs.
 
 use std::{
+    cell::Cell,
     collections::HashSet,
+    io::Read,
     path::Path,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use dkreg::{Digest, Error, ImageStore, Layer, Pull, Result, StoredImage};
@@ -59,21 +64,40 @@ fn check_compression(layer: &Layer) -> Result<()> {
 
 /// Downloads the layers of an image that are not unpacked yet.
 pub fn pull(pull: Pull<'_>, images: &ImageStore, unpacked: &LayerStore) -> Result<StoredImage> {
-    let (progress, unsupported) = (Progress::new(), AtomicBool::new(false));
+    let (progress, refuse) = (Progress::new(), Arc::new(AtomicBool::new(false)));
+    let refused = Mutex::new(None);
     let image = pull
+        .cancel_on(refuse.clone())
         .skip_layers(|layer| {
-            // Nothing is worth downloading if one layer can't be unpacked.
-            if check_compression(layer).is_err() {
-                unsupported.store(true, Ordering::Relaxed);
-            }
             // An error here shows up again when the layer is unpacked.
-            unsupported.load(Ordering::Relaxed)
-                || matches!(unpacked.get(&layer.chain_id().to_string()), Ok(Some(_)))
+            if matches!(unpacked.get(&layer.chain_id().to_string()), Ok(Some(_))) {
+                return true;
+            }
+            // Nothing is worth downloading if one layer can't be unpacked.
+            if let Err(error) = check_compression(layer) {
+                let mut refused = refused.lock().unwrap_or_else(PoisonError::into_inner);
+                refused.get_or_insert(error);
+                refuse.store(true, Ordering::Relaxed);
+            }
+            false
         })
         .progress(|layer, state| progress.update(layer, state))
         .to(images);
     progress.finish();
-    image
+    match refused.into_inner().unwrap_or_else(PoisonError::into_inner) {
+        Some(error) => Err(error),
+        None => image,
+    }
+}
+
+/// Tells whether anything was read.
+struct Noticed<'a, R>(R, &'a Cell<bool>);
+
+impl<R: Read> Read for Noticed<'_, R> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        self.1.set(true);
+        self.0.read(buffer)
+    }
 }
 
 /// Unpacks the layers that are not unpacked yet.
@@ -83,9 +107,11 @@ pub fn unpack(
     claims: &Claims,
     delete_downloads: bool,
 ) -> Result<Extracted> {
-    image
-        .layers()
-        .try_for_each(|layer| check_compression(&layer))?;
+    for layer in image.layers() {
+        if let Ok(None) = unpacked.get(&layer.chain_id().to_string()) {
+            check_compression(&layer)?;
+        }
+    }
     let mut layers: Vec<StoredLayer> = Vec::new();
     for layer in image.layers() {
         let short = &layer.digest().hex()[..12];
@@ -103,8 +129,15 @@ pub fn unpack(
                 let size = human(layer.descriptor().size);
                 note(format_args!("{short} {size} unpacking"));
                 let diff_id = layer.diff_id().to_string();
-                match unpacked.import(&diff_id, layers.last(), archive) {
-                    Ok(done) => done,
+                // If another program was faster, the archive is not read.
+                let read = Cell::new(false);
+                match unpacked.import(&diff_id, layers.last(), Noticed(archive, &read)) {
+                    Ok(done) => {
+                        if read.get() {
+                            claims.unpacked(&chain_id)?;
+                        }
+                        done
+                    }
                     Err(error) => {
                         // This deletes it, so that it doesn't fail forever.
                         if let Err(Error::DigestMismatch { .. }) = layer.verify() {
@@ -179,9 +212,25 @@ pub fn prune(
         if used.contains(&chain_id) {
             continue;
         }
+        if let Some(store) = claims.shared(&chain_id)? {
+            let store = clean(store);
+            note(format_args!(
+                "kept layer {chain_id}: the image store {store} uses it"
+            ));
+            claims.release(&chain_id)?;
+            continue;
+        }
         match unpacked.get(&chain_id.to_string()) {
-            _ if claims.shared(&chain_id)? => claims.release(&chain_id)?,
-            Ok(Some(layer)) => unused.push((chain_id, layer)),
+            Ok(Some(layer)) if claims.ours(&chain_id)? => unused.push((chain_id, layer)),
+            // Another program unpacked it after we gave up or deleted ours.
+            Ok(Some(_)) => claims.release(&chain_id)?,
+            Ok(None) if claims.has_files(&chain_id)? => {
+                failures += 1;
+                note(format_args!(
+                    "kept what is left of layer {chain_id}, which was not unpacked or deleted \
+                     completely; `dkreg extract` of its image replaces it"
+                ));
+            }
             // Unpacking it failed, or another program deleted it.
             Ok(None) => claims.release(&chain_id)?,
             Err(error) => {
@@ -207,6 +256,9 @@ pub fn prune(
             Err(error) => {
                 failures += 1;
                 note(format_args!("kept {path}: {error:#}"));
+                // It may be half deleted, and then nothing protects the layers
+                // below it any more.
+                break;
             }
         }
     }

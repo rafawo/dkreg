@@ -7,6 +7,7 @@
 // THE SOURCE CODE IS AVAILABLE UNDER THE ABOVE CHOSEN LICENSE "AS IS", WITH NO WARRANTIES.
 
 use std::{
+    cell::Cell,
     collections::HashMap,
     future::Future,
     sync::{Arc, Mutex, RwLock, mpsc::RecvTimeoutError},
@@ -15,7 +16,7 @@ use std::{
 
 use futures_util::{Stream, StreamExt, TryStreamExt};
 use http::{StatusCode, header};
-use http_body_util::{LengthLimitError, Limited};
+use http_body_util::{BodyExt, LengthLimitError, Limited};
 use oci_client::{
     Client, Reference,
     client::{BlobResponse, ClientConfig, ClientProtocol, LayerDescriptor},
@@ -41,6 +42,21 @@ const CHUNK: usize = 256 * 1024;
 /// to 4 MB or so, but some have a page of tags that is over 10 MB.
 const MAX_METADATA: usize = 32 * 1024 * 1024;
 
+/// What a request and the transport below oci-client tell each other.
+#[derive(Default)]
+struct Context {
+    /// It asks for a blob, whose size has no limit.
+    blob: bool,
+    /// Where the registry said that its token service is.
+    token_service: Cell<Option<String>>,
+    /// The size of all answers so far, as a list can have many pages.
+    metadata: Cell<usize>,
+}
+
+tokio::task_local! {
+    static CONTEXT: Context;
+}
+
 /// A runtime on one background thread. Calls send it a task and wait for the
 /// answer, which also works when the caller is itself inside async code.
 struct Worker(Option<Runtime>);
@@ -51,6 +67,7 @@ impl Worker {
         stop: &Stop,
         task: impl Future<Output = Result<T>> + Send + 'static,
     ) -> Result<T> {
+        stop.check()?;
         let (sender, receiver) = std::sync::mpsc::sync_channel(1);
         let runtime = self.0.as_ref().expect("only Drop takes the runtime");
         let task = runtime.spawn(async move {
@@ -96,8 +113,8 @@ struct Http {
     direct: reqwest::Client,
     /// For registries on this computer, which a proxy can't reach.
     local: reqwest::Client,
-    /// Where registries, by host and port, said that their token service is.
-    token_services: Arc<Mutex<HashMap<String, String>>>,
+    /// For token requests to this computer.
+    local_direct: reqwest::Client,
 }
 
 impl Http {
@@ -118,43 +135,73 @@ impl Http {
         Ok(Self {
             normal: build(builder())?,
             direct: build(builder().redirect(reqwest::redirect::Policy::none()))?,
-            local: build(builder().no_proxy())?,
-            token_services: Arc::default(),
+            local: build(
+                builder()
+                    .no_proxy()
+                    .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                        if !is_local(attempt.url().host_str()) {
+                            attempt.stop()
+                        } else if attempt.previous().len() > 10 {
+                            attempt.error("too many redirects")
+                        } else {
+                            attempt.follow()
+                        }
+                    })),
+            )?,
+            local_direct: build(
+                builder()
+                    .no_proxy()
+                    .redirect(reqwest::redirect::Policy::none()),
+            )?,
         })
     }
 
-    fn client(&self, host: Option<&str>) -> &reqwest::Client {
-        let host = host.unwrap_or_default().trim_matches(['[', ']']);
-        let address = host.parse::<std::net::IpAddr>();
-        if host == "localhost" || address.is_ok_and(|address| address.is_loopback()) {
-            &self.local
-        } else {
-            &self.normal
+    async fn execute(
+        &self,
+        request: reqwest::Request,
+        token: bool,
+    ) -> reqwest::Result<reqwest::Response> {
+        let client = match (is_local(request.url().host_str()), token) {
+            (true, true) => &self.local_direct,
+            (true, false) => &self.local,
+            (false, true) => &self.direct,
+            (false, false) => &self.normal,
+        };
+        let next = request.try_clone().filter(|_| !token);
+        let response = client.execute(request).await?;
+        if !response.status().is_redirection() {
+            return Ok(response);
         }
+        // `local` stops where the way leads to another computer.
+        let target = response.headers().get(header::LOCATION);
+        let target = target.and_then(|target| response.url().join(target.to_str().ok()?).ok());
+        let (Some(mut next), Some(target)) = (next, target) else {
+            return Ok(response);
+        };
+        *next.url_mut() = target;
+        next.headers_mut().remove(header::AUTHORIZATION);
+        self.normal.execute(next).await
     }
 
     async fn send(self, request: Request) -> std::result::Result<Response, BoxError> {
         let token = request.extensions().get::<NoRedirect>().is_some();
-        let path = request.uri().path();
-        let small = token || !path.contains("/blobs/");
-        let authority = request.uri().authority().map(|a| a.to_string());
-        let client = match request.uri().host() {
-            _ if token => &self.direct,
-            host => self.client(host),
-        };
-        let response = client.execute(reqwest::Request::try_from(request)?).await?;
+        let small = token || !CONTEXT.with(|context| context.blob);
+        let request = reqwest::Request::try_from(request)?;
+        let response = self.execute(request, token).await?;
         let url: http::Uri = response.url().as_str().parse()?;
         if let Some(realm) = realm(&response) {
-            let mut services = self
-                .token_services
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            services.insert(authority.unwrap_or_default(), realm);
+            CONTEXT.with(|context| context.token_service.set(Some(realm)));
         }
         let small = small || !response.status().is_success();
         let mut response = http::Response::from(response).map(|body| {
             if small {
-                Body::wrap(Limited::new(body, MAX_METADATA))
+                let left = CONTEXT.with(|c| MAX_METADATA.saturating_sub(c.metadata.get()));
+                let body = body.map_frame(|frame| {
+                    let size = frame.data_ref().map_or(0, |data| data.len());
+                    CONTEXT.with(|c| c.metadata.set(c.metadata.get() + size));
+                    frame
+                });
+                Body::wrap(Limited::new(body, left))
             } else {
                 Body::wrap(body)
             }
@@ -164,15 +211,28 @@ impl Http {
     }
 }
 
+/// Whether the host is this computer.
+fn is_local(host: Option<&str>) -> bool {
+    let host = host.unwrap_or_default().trim_matches(['[', ']']);
+    let address = host.parse::<std::net::IpAddr>();
+    host == "localhost" || address.is_ok_and(|address| address.is_loopback())
+}
+
 /// The address of the token service in a 401 answer.
 fn realm(response: &reqwest::Response) -> Option<String> {
     if response.status() != StatusCode::UNAUTHORIZED {
         return None;
     }
     let challenge = response.headers().get(header::WWW_AUTHENTICATE)?;
-    let challenge = challenge.to_str().ok()?;
-    let start = challenge.to_ascii_lowercase().find("realm=\"")? + "realm=\"".len();
-    challenge[start..].split('"').next().map(Into::into)
+    // oci-client uses the first one as well.
+    let mut bearer = http_auth::parser::ChallengeParser::new(challenge.to_str().ok()?)
+        .filter_map(|challenge| challenge.ok())
+        .filter(|challenge| challenge.scheme.eq_ignore_ascii_case("bearer"));
+    bearer.find_map(|challenge| {
+        let mut params = challenge.params.iter();
+        let (_, realm) = params.find(|(name, _)| name.eq_ignore_ascii_case("realm"))?;
+        Some(realm.to_unescaped())
+    })
 }
 
 /// The scheme, host and port of an https URL.
@@ -244,6 +304,7 @@ impl OciBackend {
         &self,
         registry: &str,
         what: &str,
+        blob: bool,
         stop: &Stop,
         request: impl Fn(Client, RegistryAuth) -> F,
     ) -> Result<T>
@@ -251,17 +312,26 @@ impl OciBackend {
         T: Send + 'static,
         F: Future<Output = OciResult<T>> + Send + 'static,
     {
+        let mut learned = false;
         loop {
             let client = self.client.read().unwrap_or_else(|e| e.into_inner());
             let task = request(client.clone(), self.auth(registry));
             drop(client);
-            let (what, http) = (what.to_owned(), self.http.clone());
-            let result = self.worker.run(stop, async move {
-                task.await.map_err(|error| convert(error, &what, &http))
+            let what = what.to_owned();
+            let context = Context {
+                blob,
+                ..Default::default()
+            };
+            let task = CONTEXT.scope(context, async move {
+                task.await.map_err(|error| convert(error, &what))
             });
+            let result = self.worker.run(stop, task);
             match result {
                 Err(Error::UntrustedTokenService { registry, service })
-                    if self.may_learn(&registry) && self.learn(&registry, &service) => {}
+                    if !learned && self.may_learn(&registry) && self.learn(&registry, &service) =>
+                {
+                    learned = true;
+                }
                 result => return result,
             }
         }
@@ -280,13 +350,12 @@ impl OciBackend {
         };
         let mut trusted = self.trusted.lock().unwrap_or_else(|e| e.into_inner());
         let origins = trusted.entry(protocol_name(registry)).or_default();
-        if origins.contains(&origin) {
-            // Another thread was faster, or oci-client has another objection.
-            return false;
+        // Otherwise another thread was faster.
+        if !origins.contains(&origin) {
+            origins.push(origin);
+            let client = client(&self.http, &self.config, &trusted);
+            *self.client.write().unwrap_or_else(|e| e.into_inner()) = client;
         }
-        origins.push(origin);
-        let client = client(&self.http, &self.config, &trusted);
-        *self.client.write().unwrap_or_else(|e| e.into_inner()) = client;
         true
     }
 }
@@ -296,6 +365,7 @@ fn client(http: &Http, config: &Config, trusted: &HashMap<String, Vec<reqwest::U
         protocol: ClientProtocol::HttpsExcept(config.plain_http.clone()),
         trusted_token_origins: trusted.clone(),
         max_listing_pages: 1000,
+        user_agent: USER_AGENT,
         ..Default::default()
     };
     let http = http.clone();
@@ -381,11 +451,18 @@ async fn from_url(http: Http, url: String, offset: u64, size: u64) -> Result<Dow
     let failed = |e: reqwest::Error| Error::Network(e.without_url().into());
     let bad = |_| Error::InvalidResponse("the manifest has an invalid URL".into());
     let url = reqwest::Url::parse(&url).map_err(bad)?;
-    let mut request = http.client(url.host_str()).get(url);
+    let get = || reqwest::Request::new(http::Method::GET, url.clone());
+    let mut request = get();
     if offset > 0 {
-        request = request.header(header::RANGE, format!("bytes={offset}-"));
+        let range = format!("bytes={offset}-");
+        let range = range.parse().expect("digits are valid in a header");
+        request.headers_mut().insert(header::RANGE, range);
     }
-    let response = request.send().await.map_err(failed)?;
+    let mut response = http.execute(request, false).await.map_err(failed)?;
+    // The server can't continue a download.
+    if offset > 0 && matches!(response.status().as_u16(), 400 | 416 | 501) {
+        response = http.execute(get(), false).await.map_err(failed)?;
+    }
     let skip = match response.status() {
         StatusCode::PARTIAL_CONTENT if response.content_length() != Some(size) => 0,
         status if status.is_success() => offset,
@@ -423,7 +500,7 @@ impl Backend for OciBackend {
                 }
             }
         };
-        self.run(image.registry(), &image.to_string(), stop, request)
+        self.run(image.registry(), &image.to_string(), false, stop, request)
     }
 
     fn blob(
@@ -446,7 +523,7 @@ impl Backend for OciBackend {
                 size,
             )
         };
-        let mut result = self.run(image.registry(), &name, stop, request);
+        let mut result = self.run(image.registry(), &name, true, stop, request);
         for url in &blob.urls {
             if matches!(result, Ok(_) | Err(Error::Cancelled)) {
                 break;
@@ -458,7 +535,7 @@ impl Backend for OciBackend {
             match self.worker.run(stop, download) {
                 // What the registry says is more useful, unless it is final and
                 // trying this URL again can help.
-                Err(error) if !error.is_transient() => {}
+                Err(error) if !error.is_transient() && !matches!(error, Error::Cancelled) => {}
                 other => result = other,
             }
         }
@@ -479,7 +556,7 @@ impl Backend for OciBackend {
             let reference = reference.clone();
             async move { Ok(client.list_tags(&reference, &auth, None, None).await?.tags) }
         };
-        self.run(image.registry(), &name, stop, request)
+        self.run(image.registry(), &name, false, stop, request)
     }
 
     fn catalog(&self, registry: &str, stop: &Stop) -> Result<Vec<String>> {
@@ -491,7 +568,7 @@ impl Backend for OciBackend {
                 Ok(catalog.repositories)
             }
         };
-        self.run(registry, registry, stop, request)
+        self.run(registry, registry, false, stop, request)
     }
 }
 
@@ -560,7 +637,7 @@ fn explanation(envelope: OciEnvelope) -> String {
     messages.collect::<Vec<_>>().join("; ")
 }
 
-fn convert(error: OciDistributionError, what: &str, http: &Http) -> Error {
+fn convert(error: OciDistributionError, what: &str) -> Error {
     use OciDistributionError as E;
     let what = || what.to_owned();
     let by_status = |status: u16, message: String| match status {
@@ -595,11 +672,8 @@ fn convert(error: OciDistributionError, what: &str, http: &Http) -> Error {
         E::UnauthorizedError { .. } => by_status(401, String::new()),
         E::ImageManifestNotFoundError(_) => by_status(404, String::new()),
         E::UntrustedTokenRealm { registry } => {
-            let services = http
-                .token_services
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let service = services.get(&registry).cloned().unwrap_or_default();
+            let service = CONTEXT.with(|context| context.token_service.take());
+            let service = service.unwrap_or_default();
             let registry = canonical_registry(&registry);
             Error::UntrustedTokenService { registry, service }
         }
@@ -623,4 +697,30 @@ fn request_error(error: reqwest::Error) -> Error {
         return Error::InvalidResponse(error.without_url().to_string());
     }
     Error::Network(error.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_the_token_service_among_the_challenges() {
+        let found = |challenge: &str| {
+            let response = http::Response::builder()
+                .status(401)
+                .header("WWW-Authenticate", challenge)
+                .body("")
+                .unwrap();
+            realm(&response.into())
+        };
+        let service = Some("https://a.b/t".to_owned());
+        for challenge in [
+            r#"Bearer realm="https://a.b/t",service="x""#,
+            r#"bearer service="x", Realm="https://a.b/t""#,
+            r#"Basic realm="Registry", Bearer realm="https://a.b/t""#,
+        ] {
+            assert_eq!(found(challenge), service, "{challenge}");
+        }
+        assert_eq!(found(r#"Basic realm="Registry""#), None);
+    }
 }

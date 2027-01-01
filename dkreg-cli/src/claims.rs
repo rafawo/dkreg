@@ -10,17 +10,21 @@
 //!
 //! Other programs can keep layers in the same folder, and so can `dkreg` with
 //! another image store. `dkreg prune --extracted` must not delete theirs. A
-//! layer that dkreg unpacks gets a folder `dkreg/<chain ID>` next to the layers,
-//! with a file for each image store that uses it.
+//! layer that dkreg unpacks gets a folder `dkreg/<chain ID>` next to the layers.
+//! It has a file for each image store that uses the layer, which holds the path
+//! of the store, and the file `unpacked`, which tells that dkreg and not another
+//! program unpacked the layer that is there now.
 
 use std::{
     fs::{self, File},
-    io,
+    io::{self, Read, Write},
     path::{Path, PathBuf},
 };
 
 use dkreg::{Digest, Error, Result};
 use fs4::FileExt;
+
+const UNPACKED: &str = "unpacked";
 
 fn at<T>(path: &Path, result: io::Result<T>) -> Result<T> {
     result.map_err(|e| Error::Io(io::Error::new(e.kind(), format!("{}: {e}", path.display()))))
@@ -57,12 +61,15 @@ impl Claims {
         let options = options.create(true).read(true).write(true).truncate(false);
         let file = at(&path, options.open(&path))?;
         at(&path, lock(&file))?;
-        // One spelling for every way to write the path.
-        let store = at(store, fs::canonicalize(store))?;
-        let store = store.to_string_lossy().into_owned();
+        // One spelling for every way to write the path. With the ID, a store that
+        // is moved or copied gets claims of its own, and so does a new store in
+        // the place of an old one.
+        let path = at(store, fs::canonicalize(store))?;
+        let store = path.to_string_lossy().into_owned();
+        let name = format!("{} {store}", id(&path)?);
         Ok(Self {
             folder,
-            file: Digest::of(store.as_bytes()).hex(),
+            file: Digest::of(name.as_bytes()).hex(),
             store,
             _lock: file,
         })
@@ -73,12 +80,51 @@ impl Claims {
     /// layer is there already, it counts only if dkreg unpacked it.
     pub fn claim(&self, chain_id: &Digest, unpacked: bool) -> Result<()> {
         let folder = self.folder.join(chain_id.hex());
-        if unpacked && !at(&folder, folder.try_exists())? {
+        if unpacked && !self.ours(chain_id)? {
             return Ok(());
         }
         at(&folder, fs::create_dir_all(&folder))?;
         let path = folder.join(&self.file);
         at(&path, fs::write(&path, &self.store))
+    }
+
+    /// When the description of the layer was written, which tells the layer that
+    /// dkreg unpacked from one that another program unpacked later.
+    fn stamp(&self, chain_id: &Digest) -> Option<String> {
+        let description = self
+            .folder
+            .parent()?
+            .join(format!("{}.json", chain_id.hex()));
+        Some(format!(
+            "{:?}",
+            fs::metadata(description).ok()?.modified().ok()?
+        ))
+    }
+
+    /// Notes that dkreg has unpacked a layer that this store has a claim on. A
+    /// crash before this only leaves a layer that is never deleted.
+    pub fn unpacked(&self, chain_id: &Digest) -> Result<()> {
+        let path = self.folder.join(chain_id.hex()).join(UNPACKED);
+        at(
+            &path,
+            fs::write(&path, self.stamp(chain_id).unwrap_or_default()),
+        )
+    }
+
+    /// Whether dkreg unpacked the layer that is there now.
+    pub fn ours(&self, chain_id: &Digest) -> Result<bool> {
+        let path = self.folder.join(chain_id.hex()).join(UNPACKED);
+        match fs::read_to_string(&path) {
+            Ok(stamp) => Ok(Some(stamp) == self.stamp(chain_id)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => at(&path, Err(e)),
+        }
+    }
+
+    /// Whether an unpacked layer or a part of one is there.
+    pub fn has_files(&self, chain_id: &Digest) -> Result<bool> {
+        let folder = self.folder.with_file_name(chain_id.hex());
+        at(&folder, folder.try_exists())
     }
 
     /// The layers this store has a claim on.
@@ -97,15 +143,18 @@ impl Claims {
         Ok(layers)
     }
 
-    /// Whether another store uses the layer too.
-    pub fn shared(&self, chain_id: &Digest) -> Result<bool> {
+    /// The path of another store that uses the layer too.
+    pub fn shared(&self, chain_id: &Digest) -> Result<Option<String>> {
         let folder = self.folder.join(chain_id.hex());
         for entry in at(&folder, fs::read_dir(&folder))? {
-            if at(&folder, entry)?.file_name() != *self.file {
-                return Ok(true);
+            let entry = at(&folder, entry)?;
+            let name = entry.file_name();
+            if name != *self.file && name != *UNPACKED {
+                let store = fs::read(entry.path()).unwrap_or_default();
+                return Ok(Some(String::from_utf8_lossy(&store).into_owned()));
             }
         }
-        Ok(false)
+        Ok(None)
     }
 
     /// Gives up the store's claim.
@@ -113,10 +162,32 @@ impl Claims {
         let folder = self.folder.join(chain_id.hex());
         let path = folder.join(&self.file);
         at(&path, fs::remove_file(&path))?;
+        if self.shared(chain_id)?.is_none() {
+            let _ = fs::remove_file(folder.join(UNPACKED));
+        }
         // Fails if another store has a claim, which is as it should be.
         let _ = fs::remove_dir(&folder);
         Ok(())
     }
+}
+
+/// A number of its own for every store.
+fn id(store: &Path) -> Result<String> {
+    let path = store.join("dkreg").join("id");
+    let mut options = File::options();
+    let options = options.create(true).read(true).write(true).truncate(false);
+    let mut file = at(&path, options.open(&path))?;
+    at(&path, FileExt::lock(&file))?;
+    let mut id = String::new();
+    at(&path, file.read_to_string(&mut id))?;
+    if id.is_empty() {
+        use std::hash::{BuildHasher, RandomState};
+        // Seeded by the system's source of random numbers.
+        let random = || RandomState::new().hash_one(std::time::SystemTime::now());
+        id = format!("{:016x}{:016x}", random(), random());
+        at(&path, file.write_all(id.as_bytes()))?;
+    }
+    Ok(id)
 }
 
 #[cfg(test)]
@@ -128,11 +199,15 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let path = |name: &str| {
             let path = folder.path().join(name);
-            fs::create_dir_all(&path).unwrap();
+            fs::create_dir_all(path.join("dkreg")).unwrap();
             path
         };
         let (layers, a, b) = (path("layers"), path("a"), path("b"));
         let [ours, theirs, both] = [&b"1"[..], b"2", b"3"].map(Digest::of);
+        let unpack = |layer: &Digest| {
+            fs::write(layers.join(format!("{}.json", layer.hex())), "").unwrap();
+        };
+        unpack(&theirs);
         {
             // Two can unpack at the same time.
             let a = Claims::to_extract(&layers, &a).unwrap();
@@ -140,6 +215,10 @@ mod tests {
             a.claim(&ours, false).unwrap();
             a.claim(&theirs, true).unwrap();
             a.claim(&both, false).unwrap();
+            for layer in [&ours, &both] {
+                unpack(layer);
+                a.unpacked(layer).unwrap();
+            }
             b.claim(&both, true).unwrap();
         }
         let claims = Claims::to_prune(&layers, &a.join("../a")).unwrap();
@@ -148,13 +227,53 @@ mod tests {
         let mut expected = [ours, both];
         expected.sort();
         assert_eq!(list, expected, "not what another program unpacked");
-        assert!(!claims.shared(&ours).unwrap() && claims.shared(&both).unwrap());
+        assert!(claims.shared(&ours).unwrap().is_none());
+        let other = claims.shared(&both).unwrap().unwrap();
+        assert_eq!(Path::new(&other), fs::canonicalize(&b).unwrap());
         claims.release(&both).unwrap();
         claims.release(&ours).unwrap();
         assert!(claims.list().unwrap().is_empty());
         drop(claims);
         let claims = Claims::to_prune(&layers, &b).unwrap();
         assert_eq!(claims.list().unwrap(), [both]);
-        assert!(!claims.shared(&both).unwrap());
+        assert!(claims.shared(&both).unwrap().is_none());
+        assert!(claims.ours(&both).unwrap());
+    }
+
+    #[test]
+    fn a_layer_that_another_program_unpacked_is_not_ours() {
+        let folder = tempfile::tempdir().unwrap();
+        fs::create_dir(folder.path().join("dkreg")).unwrap();
+        let claims = Claims::to_extract(folder.path(), folder.path()).unwrap();
+        let layer = Digest::of(b"1");
+        let description = folder.path().join(format!("{}.json", layer.hex()));
+        assert!(!claims.has_files(&layer).unwrap());
+        fs::create_dir(folder.path().join(layer.hex())).unwrap();
+        assert!(claims.has_files(&layer).unwrap());
+        // We wanted to unpack it, but failed, and then the other one did it.
+        claims.claim(&layer, false).unwrap();
+        fs::write(&description, "").unwrap();
+        assert!(!claims.ours(&layer).unwrap());
+        // We did unpack it. It was deleted, and the other one did it again.
+        claims.unpacked(&layer).unwrap();
+        assert!(claims.ours(&layer).unwrap());
+        let file = File::options().write(true).open(&description).unwrap();
+        file.set_modified(std::time::SystemTime::UNIX_EPOCH)
+            .unwrap();
+        assert!(!claims.ours(&layer).unwrap());
+    }
+
+    #[test]
+    fn a_new_store_in_an_old_place_has_no_claims() {
+        let folder = tempfile::tempdir().unwrap();
+        let (layers, store) = (folder.path().join("l"), folder.path().join("s"));
+        let claims = || {
+            fs::create_dir_all(store.join("dkreg")).unwrap();
+            Claims::to_extract(&layers, &store).unwrap()
+        };
+        claims().claim(&Digest::of(b"1"), false).unwrap();
+        assert_eq!(claims().list().unwrap().len(), 1);
+        fs::rename(&store, folder.path().join("moved")).unwrap();
+        assert!(claims().list().unwrap().is_empty());
     }
 }

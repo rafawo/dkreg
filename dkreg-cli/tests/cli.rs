@@ -11,7 +11,7 @@
 #[path = "../../dkreg/tests/fake/mod.rs"]
 mod fake;
 
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 use dkreg::Digest;
 use fake::Fake;
@@ -156,9 +156,11 @@ fn does_the_work_even_if_nobody_reads_the_output() {
     let s = Setup::new();
     s.fake.add_image(Some("2"), "10.0.26100.1", &[b"base"]);
     let without_reader = |args: &str| {
-        let (reader, writer) = std::io::pipe().unwrap();
-        drop(reader);
-        let output = s.command(args).stdout(writer).output().unwrap();
+        let mut command = s.command(args);
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = command.spawn().unwrap();
+        drop(child.stdout.take());
+        let output = child.wait_with_output().unwrap();
         assert!(output.status.success(), "{output:?}");
     };
     s.run(PULL);
@@ -212,6 +214,41 @@ fn says_how_to_allow_a_token_service() {
     );
     let text = run("tags --plain-http --token-service https://127.0.0.1:1 REG/a");
     assert!(text.contains("network error"), "{text}");
+}
+
+#[test]
+fn a_password_for_this_computer_does_not_go_to_the_proxy() {
+    let s = Setup::new();
+    {
+        let mut state = s.fake.state.lock().unwrap();
+        state.token = Some("abc".into());
+        state.login = Some("Basic dXNlcjpwYXNz".into()); // user:pass
+    }
+    // Another registry plays the proxy.
+    let proxy = Fake::start();
+    let mut command = s.command("tags --plain-http REG/a");
+    command
+        .env("DKREG_USER", "user")
+        .env("DKREG_PASSWORD", "pass");
+    for variable in ["NO_PROXY", "no_proxy"] {
+        command.env_remove(variable);
+    }
+    for variable in ["HTTP_PROXY", "http_proxy", "ALL_PROXY"] {
+        command.env(variable, format!("http://{}", proxy.address));
+    }
+    let output = command.output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(proxy.state.lock().unwrap().registry.is_empty());
+}
+
+#[test]
+fn an_empty_option_is_a_mistake() {
+    let s = Setup::new();
+    s.run(PULL);
+    let mut command = s.command("prune --max-size 0 --store");
+    let output = command.arg("").output().unwrap();
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert!(!s.run("images").is_empty());
 }
 
 #[test]

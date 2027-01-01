@@ -32,6 +32,10 @@ pub fn clean(text: impl fmt::Display) -> String {
 
 /// Tells the user what is going on, on standard error.
 pub fn note(text: fmt::Arguments) {
+    // Errors can have several lines, and names of files in an image.
+    let text = text.to_string();
+    let text: Vec<_> = text.lines().map(clean).collect();
+    let text = text.join("\n");
     // Nothing useful can be done if standard error is closed.
     let _ = writeln!(std::io::stderr(), "{text}");
 }

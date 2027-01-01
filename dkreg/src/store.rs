@@ -311,6 +311,9 @@ impl ImageStore {
 
     /// Deletes layers that no image uses, and unfinished downloads. Leaves alone
     /// what is in use, such as the downloads of a running pull.
+    ///
+    /// While [`damaged_images`](Self::damaged_images) lists an image whose
+    /// manifest can't be read, unused layers stay, as they may be its own.
     pub fn prune(&self) -> Result<Pruned> {
         self.prune_to(u64::MAX)
     }
@@ -325,9 +328,11 @@ impl ImageStore {
         let mut pruned = Pruned::default();
 
         let mut images = Vec::new();
+        let mut damaged = false;
         for entry in &index.manifests {
             let mut blobs = HashSet::new();
             self.reach(&entry.digest, &mut blobs, 0)?;
+            damaged |= self.read_small(&entry.digest)?.is_none();
             images.push((self.last_used(&entry.digest)?, entry.clone(), blobs));
         }
         images.sort_by_key(|(used, ..)| *used);
@@ -343,7 +348,7 @@ impl ImageStore {
             let Some(blob) = blob_of(&path) else { continue };
             if users.contains_key(&blob) {
                 sizes.insert(blob, size);
-            } else if !self.in_use(&blob)? {
+            } else if !damaged && !self.in_use(&blob)? {
                 pruned.delete(&path, size);
             }
         }
@@ -361,6 +366,10 @@ impl ImageStore {
             if total <= max_bytes {
                 break;
             }
+            // Images of other tools have no name that could be reported.
+            let Some(name) = entry_name(entry) else {
+                continue;
+            };
             if self.in_use(&entry.digest)? {
                 continue;
             }
@@ -376,13 +385,11 @@ impl ImageStore {
                 }
             }
             index.manifests.retain(|other| other != entry);
-            pruned
-                .images
-                .extend(entry_name(entry).map(|name| RemovedImage {
-                    name,
-                    platform: entry.platform.clone().unwrap_or_default(),
-                    digest: entry.digest,
-                }));
+            pruned.images.push(RemovedImage {
+                name,
+                platform: entry.platform.clone().unwrap_or_default(),
+                digest: entry.digest,
+            });
         }
         // Update the list first: an image must not point to deleted content.
         if index.manifests.len() < images.len() {
@@ -539,11 +546,29 @@ impl ImageStore {
         Ok(content.filter(|content| Digest::of(content) == *digest))
     }
 
-    /// Deletes a damaged blob, even if it is in use.
-    pub(crate) fn discard(&self, digest: &Digest) -> Result<()> {
+    /// Deletes a damaged blob, even if it is in use, unless someone else
+    /// repaired it since `seen`.
+    pub(crate) fn discard(&self, digest: &Digest, seen: &fs::Metadata) -> Result<()> {
         let _store = lock(&self.own("store.lock"), true)?;
         let path = self.blob_path(digest);
-        at(&path, found(fs::remove_file(&path)))?;
+        let now = at(&path, found(fs::metadata(&path)))?;
+        let same = |now: &fs::Metadata| {
+            now.len() == seen.len() && now.modified().ok() == seen.modified().ok()
+        };
+        if now.as_ref().is_some_and(same) {
+            at(&path, found(fs::remove_file(&path)))?;
+        }
+        Ok(())
+    }
+
+    /// Deletes a manifest or config that is damaged but counts as stored.
+    #[cfg_attr(not(feature = "oci-client"), allow(dead_code))]
+    pub(crate) fn discard_small(&self, blob: &Descriptor) -> Result<()> {
+        let _store = lock(&self.own("store.lock"), true)?;
+        if self.has(blob)? && self.read_small(&blob.digest)?.is_none() {
+            let path = self.blob_path(&blob.digest);
+            at(&path, found(fs::remove_file(&path)))?;
+        }
         Ok(())
     }
 
@@ -600,8 +625,20 @@ impl ImageStore {
 
     /// Needs the index lock.
     fn write_index(&self, index: &ImageIndex) -> Result<()> {
-        let json = serde_json::to_vec(index).map_err(|e| Error::Io(e.into()))?;
-        self.replace(&self.root.join("index.json"), &json)
+        let path = self.root.join("index.json");
+        let mut json = serde_json::to_value(index).map_err(|e| Error::Io(e.into()))?;
+        // Entries that `ImageIndex` can't hold belong to other tools.
+        let old = at(&path, found(fs::read(&path)))?.unwrap_or_default();
+        let old: serde_json::Value = serde_json::from_slice(&old).unwrap_or_default();
+        let old = old["manifests"].as_array().into_iter().flatten();
+        let foreign = old.filter(|entry| {
+            let digest = entry["digest"].as_str();
+            !digest.is_some_and(|digest| digest.starts_with("sha256:"))
+        });
+        if let Some(entries) = json["manifests"].as_array_mut() {
+            entries.extend(foreign.cloned());
+        }
+        self.replace(&path, json.to_string().as_bytes())
     }
 
     /// Writes a whole file, so that a crash leaves the old or the new content.
@@ -738,10 +775,15 @@ impl StoredImage {
 
     /// The layers, base layer first.
     pub fn layers(&self) -> impl DoubleEndedIterator<Item = StoredLayer> + ExactSizeIterator {
-        self.image.layers().iter().map(|layer| StoredLayer {
-            layer: layer.clone(),
-            lease: self.lease.clone(),
-        })
+        let layers = self.image.layers();
+        layers
+            .iter()
+            .enumerate()
+            .map(move |(i, layer)| StoredLayer {
+                again: layers[i + 1..].iter().any(|l| l.digest() == layer.digest()),
+                layer: layer.clone(),
+                lease: self.lease.clone(),
+            })
     }
 
     /// The bytes on disk of the layers that are stored. Images that share
@@ -774,6 +816,8 @@ impl Deref for StoredImage {
 #[derive(Clone, Debug)]
 pub struct StoredLayer {
     layer: Layer,
+    /// A layer further up has the same content.
+    again: bool,
     lease: Arc<Lease>,
 }
 
@@ -818,23 +862,30 @@ impl StoredLayer {
                 read => hasher.update(&buffer[..read]),
             }
         }
+        let seen = at(&path, file.metadata())?;
         drop(file);
         let (expected, actual) = (self.layer.digest(), hasher.finish());
         if expected == actual {
             return Ok(());
         }
-        self.lease.store.discard(&expected)?;
+        self.lease.store.discard(&expected, &seen)?;
         Err(Error::DigestMismatch { expected, actual })
     }
 
     /// Deletes the layer from the store, for example after unpacking it, and
     /// tells whether it did.
     ///
+    /// If the image has the same layer again further up, it stays until this is
+    /// called for the last one.
+    ///
     /// If another program uses the same layer, or another [`StoredImage`] does
     /// that is not a clone of this one, then it stays, for them to delete.
     /// Otherwise every image that has this layer loses it, and downloads it
     /// again on its next pull.
     pub fn delete_download(&self) -> Result<bool> {
+        if self.again {
+            return Ok(false);
+        }
         let (store, digest) = (&self.lease.store, self.layer.digest());
         let _store = lock(&store.own("store.lock"), true)?;
         self.lease.locks().remove(&digest);
@@ -851,5 +902,29 @@ impl Deref for StoredLayer {
 
     fn deref(&self) -> &Layer {
         &self.layer
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_layer_that_was_repaired_meanwhile_is_not_discarded() {
+        let folder = tempfile::tempdir().unwrap();
+        let store = ImageStore::open(folder.path()).unwrap();
+        let digest = Digest::of(b"good");
+        let path = store.blob_path(&digest);
+        fs::write(&path, b"evil").unwrap();
+        let file = File::options().write(true).open(&path).unwrap();
+        file.set_modified(SystemTime::UNIX_EPOCH).unwrap();
+        let seen = file.metadata().unwrap();
+        fs::write(&path, b"good").unwrap();
+        store.discard(&digest, &seen).unwrap();
+        assert!(path.exists());
+        store
+            .discard(&digest, &fs::metadata(&path).unwrap())
+            .unwrap();
+        assert!(!path.exists());
     }
 }
