@@ -118,11 +118,7 @@ struct Retry {
 impl Retry {
     /// Waits before the next attempt, or gives the error back if there is none.
     fn wait(&self, failures: u32, error: Error, stop: &Stop) -> Result<()> {
-        // A wrong name or a closed port is unlikely to change soon.
-        let attempts = self
-            .attempts
-            .min(if unreachable(&error) { 2 } else { u32::MAX });
-        if failures > attempts || !error.is_transient() {
+        if failures > self.attempts || !error.is_transient() {
             return Err(error);
         }
         let factor = 2u32.saturating_pow(failures - 1).min(32);
@@ -136,6 +132,10 @@ impl Retry {
                 Ok(value) => return Ok(value),
                 Err(error) => {
                     failures += 1;
+                    // A wrong name or a closed port is unlikely to change soon.
+                    if failures > 2 && unreachable(&error) {
+                        return Err(error);
+                    }
                     self.wait(failures, error, stop)?;
                 }
             }
@@ -379,9 +379,7 @@ impl Client {
         lease.hold([blob.digest])?;
         if lease.store.read_small(&blob.digest)?.is_none() {
             // A damaged one would count as stored.
-            if lease.store.has(blob)? {
-                lease.store.discard(&blob.digest)?;
-            }
+            lease.store.discard_small(blob)?;
             download(self, name, blob, lease, &|_| ())?;
         }
         match lease.store.read_small(&blob.digest)? {

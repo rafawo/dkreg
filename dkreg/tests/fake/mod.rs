@@ -39,6 +39,7 @@ pub struct Request {
     pub path: String,
     pub authorization: Option<String>,
     pub range: Option<String>,
+    pub user_agent: Option<String>,
 }
 
 #[derive(Default)]
@@ -60,6 +61,8 @@ pub struct State {
     pub realm: Option<String>,
     /// Instead of what the registry would answer for a path that ends like this.
     pub answers: HashMap<&'static str, (u16, Vec<u8>)>,
+    /// The next page of every list of tags, instead of a second page.
+    pub next_page: Option<String>,
     pub registry: Vec<Request>,
     pub storage: Vec<Request>,
 }
@@ -122,6 +125,7 @@ fn answer(mut stream: TcpStream, handler: &dyn Fn(Request) -> Reply) -> Option<(
         path,
         authorization: headers.remove("authorization"),
         range: headers.remove("range"),
+        user_agent: headers.remove("user-agent"),
     });
     let mut head = format!(
         "HTTP/1.1 {} X\r\nConnection: close\r\nContent-Length: {}\r\n",
@@ -231,6 +235,17 @@ fn registry(state: &mut State, request: &Request, storage: &str) -> Reply {
         return error(state.fail_first.1);
     }
     let path = request.path.split('?').next().unwrap();
+    if let Some(next) = state
+        .next_page
+        .as_ref()
+        .filter(|_| path.ends_with("/a/tags/list"))
+    {
+        let mut reply = reply(200, r#"{"name":"a","tags":["1"]}"#);
+        reply
+            .headers
+            .push(("Link", format!("<{next}>; rel=\"next\"")));
+        return reply;
+    }
     for (end, (status, body)) in &state.answers {
         if path.ends_with(end) {
             return reply(*status, body.clone());

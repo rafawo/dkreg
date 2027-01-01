@@ -23,7 +23,7 @@ for layer in image.layers() { // base layer first
 }
 ```
 
-The [`dkreg` command](dkreg-cli/README.md) does the same from a terminal: `cargo install dkreg-cli`.
+The [`dkreg` command](https://github.com/rafawo/dkreg/blob/main/dkreg-cli/README.md) does the same from a terminal: `cargo install dkreg-cli`.
 
 ## API
 
@@ -46,7 +46,7 @@ The [`dkreg` command](dkreg-cli/README.md) does the same from a terminal: `cargo
 - **Cheap to pull again.** A pull asks the registry what the tag means now, and downloads only what is missing. `store.find` uses an image without the network.
 - **Safe to share.** Several programs can use one store at the same time. A layer that two of them need is downloaded once.
 - **Nothing is deleted unless you ask.** `remove` takes an image off the list, `prune` deletes layers that no image uses, and `prune_to` also removes the least recently used images until the store fits a size. Neither touches what is in use, in any program: the downloads of a running pull, and the layers of a `StoredImage` that came from a pull or from `find`.
-- **Repairs itself.** A pull replaces a damaged manifest or config. Layers are not read again on every pull; `verify` checks one, and deletes it if it is damaged so that the next pull gets it again.
+- **Repairs itself.** A pull replaces a damaged manifest or config. Layers are not read again on every pull; `verify` checks one, and deletes it if it is damaged so that the next pull gets it again. While an image can't be read, `prune` keeps layers that may be its own.
 - **Works with unpacked layers.** After unpacking a layer you can delete its download with `delete_download`. `skip_layers` then keeps the next pull from fetching it, by its `chain_id`.
 - **A standard format.** The folder is an [OCI image layout](https://github.com/opencontainers/image-spec/blob/main/image-layout.md). By default it is `%LOCALAPPDATA%\dkreg` on Windows and `~/.local/share/dkreg` on Linux.
 

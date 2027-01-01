@@ -689,6 +689,13 @@ fn a_repeated_layer_counts_once() {
     assert_eq!(image.size().unwrap(), 9);
     assert_eq!(contents(&image).len(), 3);
     assert_eq!(s.downloads(b"empty"), 1);
+
+    // Unpack a layer, delete it, and go on.
+    for layer in image.layers() {
+        drop(layer.open().unwrap());
+        layer.delete_download().unwrap();
+    }
+    assert!(!s.has(b"base") && !s.has(b"empty"));
 }
 
 #[test]
@@ -701,16 +708,24 @@ fn keeps_what_is_not_ours() {
         serde_json::from_slice(&std::fs::read(&list).unwrap()).unwrap();
     index["annotations"] = json!({"x": "y"});
     index["manifests"][0]["artifactType"] = "z".into();
+    // An entry without a name of ours, and one that dkreg can't read.
+    let other = s.fake.add_image(None, VERSION, &[b"x"]);
+    let sha512 =
+        json!({"mediaType": "m", "digest": format!("sha512:{}", "0".repeat(128)), "size": 1});
+    let entries = index["manifests"].as_array_mut().unwrap();
+    entries.extend([serde_json::to_value(&other).unwrap(), sha512.clone()]);
     std::fs::write(&list, index.to_string()).unwrap();
     let foreign = s.folder.path().join("blobs/sha256/README");
     std::fs::write(&foreign, b"hi").unwrap();
 
     s.fake.add_image(Some("2"), VERSION, &[b"base"]);
     s.pull("a:2").unwrap();
-    s.store.prune().unwrap();
+    // Damaged or not, an image without a name is for others to remove.
+    assert_eq!(s.store.prune_to(0).unwrap().images.len(), 2);
     let index: serde_json::Value = serde_json::from_slice(&std::fs::read(&list).unwrap()).unwrap();
+    assert!(index["manifests"].as_array().unwrap().contains(&sha512));
     assert_eq!(index["annotations"]["x"], "y");
-    assert_eq!(index["manifests"][0]["artifactType"], "z");
+    assert_eq!(index["manifests"][0]["digest"], other.digest.to_string());
     assert!(foreign.exists());
 }
 
@@ -767,4 +782,29 @@ fn prune_goes_on_after_a_file_it_cannot_delete() {
     assert!(s.has(b"base") && !s.has(b"update"));
     drop(file);
     assert_eq!(s.store.prune().unwrap().freed, 4);
+}
+
+#[test]
+fn prune_keeps_the_layers_of_a_damaged_image() {
+    let s = setup();
+    s.fake.add_image(Some("1"), VERSION, &[b"base"]);
+    let digest = s.pull("a:1").unwrap().digest();
+    let manifest = s.folder.path().join("blobs/sha256").join(digest.hex());
+    std::fs::write(manifest, b"{}").unwrap();
+    s.store.prune().unwrap();
+    assert!(s.has(b"base"));
+    s.pull("a:1").unwrap();
+    assert_eq!(s.downloads(b"base"), 1);
+}
+
+#[test]
+fn cancelling_works_while_data_keeps_coming() {
+    let s = setup();
+    s.fake.add_image(Some("1"), VERSION, &[b"base"]);
+    let (client, name) = (s.fake.client(), s.fake.name("a:1"));
+    let flag = Arc::new(AtomicBool::new(true));
+    let pull = client.pull(&name).platform(Platform::windows_amd64());
+    let error = pull.cancel_on(flag).to(&s.store).unwrap_err();
+    assert!(matches!(error, Error::Cancelled), "{error:?}");
+    assert!(s.fake.state.lock().unwrap().registry.is_empty());
 }

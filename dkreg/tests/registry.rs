@@ -11,7 +11,8 @@
 mod fake;
 
 use std::{
-    io::Read,
+    io::{Read, Write},
+    net::{TcpListener, TcpStream},
     sync::atomic::{AtomicUsize, Ordering},
     time::{Duration, Instant},
 };
@@ -410,6 +411,17 @@ fn another_token_service_needs_permission_to_get_credentials() {
     assert!(matches!(error, Error::Network(_)), "{error:?}");
     assert!(REQUESTS.load(Ordering::Relaxed) > 0);
 
+    // Requests that find out at the same time all may use it.
+    let anonymous = fake.builder().retries(0).build().unwrap();
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| {
+                let error = anonymous.manifest(&name).unwrap_err();
+                assert!(matches!(error, Error::Network(_)), "{error:?}");
+            });
+        }
+    });
+
     // But never over plain HTTP.
     fake.state.lock().unwrap().realm = Some("http://127.0.0.1:1/token".into());
     let error = fake.client().manifest(&name).unwrap_err();
@@ -431,6 +443,101 @@ fn refuses_endless_answers() {
         let error = fake.client().manifest(&fake.name(tag)).unwrap_err();
         assert!(matches!(error, Error::InvalidResponse(_)), "{error:?}");
     }
+}
+
+#[test]
+fn refuses_endless_lists() {
+    // A registry chooses the address of the next page, also one that looks like
+    // a layer's.
+    let fake = Fake::start();
+    let mut state = fake.state.lock().unwrap();
+    state.next_page = Some("/v2/a/blobs/x".into());
+    let huge = vec![b' '; 40 * 1024 * 1024];
+    state.answers.insert("/blobs/x", (200, huge));
+    drop(state);
+    let error = fake.client().tags(&fake.name("a")).unwrap_err();
+    assert!(matches!(error, Error::InvalidResponse(_)), "{error:?}");
+
+    // Pages that are large together.
+    let page = format!("{{\"name\":\"a\",\"tags\":[]{}}}", " ".repeat(1024 * 1024));
+    let mut state = fake.state.lock().unwrap();
+    state.next_page = None;
+    state.answers.insert("/blobs/x", (200, page.into()));
+    state.next_page = Some("/v2/a/tags/list".into());
+    drop(state);
+    let error = fake.client().tags(&fake.name("a")).unwrap_err();
+    assert!(matches!(error, Error::InvalidResponse(_)), "{error:?}");
+}
+
+#[test]
+fn says_who_it_is() {
+    let fake = Fake::start();
+    let blob = fake.add_blob(b"x");
+    read(&fake, &blob).unwrap();
+    let state = fake.state.lock().unwrap();
+    for request in state.registry.iter().chain(&state.storage) {
+        let agent = request.user_agent.as_deref().unwrap_or_default();
+        assert!(agent.starts_with("dkreg/"), "{agent}");
+    }
+}
+
+#[test]
+fn resumes_from_another_url_that_cannot_send_a_part() {
+    let content = big();
+    for status in [400, 416, 501] {
+        let fake = Fake::start();
+        let mut blob = Descriptor::new("t", Digest::of(&content), content.len() as u64);
+        blob.urls = vec![format!("http://{}/elsewhere", fake.storage)];
+        {
+            let mut state = fake.state.lock().unwrap();
+            state.blobs.insert("elsewhere".into(), content.clone());
+            state.cut_downloads = 1;
+            state.range = Range::Refused(status);
+        }
+        assert!(read(&fake, &blob).unwrap() == content);
+    }
+}
+
+#[test]
+fn survives_a_registry_that_restarts_during_a_download() {
+    fn answer(mut stream: TcpStream, content: &[u8], length: usize) {
+        let mut request = [0; 4096];
+        let size = stream.read(&mut request).unwrap();
+        let request = String::from_utf8_lossy(&request[..size]).to_lowercase();
+        let from = request.split("range: bytes=").nth(1);
+        let from = from.map(|rest| rest.split('-').next().unwrap().parse().unwrap());
+        let (status, body) = match from {
+            Some(from) => (206, &content[from..]),
+            None => (200, content),
+        };
+        let size = body.len();
+        let head = format!("HTTP/1.1 {status} X\r\nConnection: close\r\nContent-Length: {size}");
+        write!(stream, "{head}\r\n\r\n").unwrap();
+        stream.write_all(&body[..length.min(size)]).unwrap();
+    }
+    let content = vec![7; 100_000];
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let served = content.clone();
+    let server = std::thread::spawn(move || {
+        answer(listener.accept().unwrap().0, &served, 50_000);
+        drop(listener);
+        std::thread::sleep(Duration::from_secs(1));
+        let listener = TcpListener::bind(address).unwrap();
+        answer(listener.accept().unwrap().0, &served, usize::MAX);
+    });
+    let client = dkreg::Client::builder()
+        .plain_http(&address.to_string())
+        .retry_delay(Duration::from_millis(100))
+        .build()
+        .unwrap();
+    let name = format!("{address}/a").parse().unwrap();
+    let blob = Descriptor::new("t", Digest::of(&content), content.len() as u64);
+    let mut read = Vec::new();
+    let mut download = client.open_blob(&name, &blob).unwrap();
+    download.read_to_end(&mut read).unwrap();
+    assert!(read == content);
+    server.join().unwrap();
 }
 
 #[test]

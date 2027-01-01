@@ -8,23 +8,31 @@
 
 //! The `dkreg` command.
 
+#[cfg(any(windows, test))]
+mod claims;
 #[cfg(windows)]
 mod extract;
 mod output;
 mod size;
 
-use std::{path::PathBuf, process::ExitCode};
+use std::{
+    ffi::OsString,
+    io::{IsTerminal, Write},
+    path::PathBuf,
+    process::ExitCode,
+};
 
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, CommandFactory, Parser, Subcommand, error::ErrorKind};
 use dkreg::{Client, Credentials, Error, ImageRef, ImageStore, Platform, Result, StoredImage};
 use serde_json::json;
 
-use output::{Progress, ago, print};
+use output::{Progress, ago, clean, note, print};
 use size::{human, parse_size};
 
 const SIGN_IN: &str = "\
 To sign in to a registry, set DKREG_USER and DKREG_PASSWORD, or DKREG_TOKEN. They
-are sent only to the registry in the command and its token service.";
+are sent only to the registry in the command and its token service. If you also
+set DKREG_REGISTRY, they are sent only to that registry.";
 
 /// Pull container images without Docker.
 ///
@@ -66,7 +74,13 @@ enum Command {
         /// [default: the newest that isn't newer than this computer's]
         #[arg(long, value_name = "BUILD")]
         windows_build: Option<u32>,
-        /// Delete each download once it is unpacked, to save disk space
+        /// How many layers to download at the same time
+        #[arg(long, default_value_t = 3)]
+        parallel: usize,
+        /// Unpack an image that is in the store, without asking the registry
+        #[arg(long)]
+        offline: bool,
+        /// Delete the downloads once all layers are unpacked, to save disk space
         #[arg(long)]
         delete_downloads: bool,
         /// Print the image and the folders of its layers as JSON
@@ -125,11 +139,12 @@ enum Command {
     /// Delete layers that no image uses, and unfinished downloads
     Prune {
         /// Also remove the least recently used images until the store takes at
-        /// most this much, such as 20GB
+        /// most this much, such as 20GB. Doesn't count unpacked layers
         #[arg(long, value_parser = parse_size)]
         max_size: Option<u64>,
-        /// Also delete unpacked layers that no image uses. Stop the containers
-        /// that use them first, and run as administrator
+        /// Also delete layers that `dkreg extract` unpacked and that no image
+        /// uses. Stop the containers that use them first, and run as
+        /// administrator
         #[cfg(windows)]
         #[arg(long)]
         extracted: bool,
@@ -153,11 +168,15 @@ struct PlatformArgs {
 }
 
 impl PlatformArgs {
-    fn platform(self) -> Platform {
+    fn platform(self) -> std::result::Result<Platform, &'static str> {
         match (self.platform, self.windows_build) {
-            (platform, None) => platform.unwrap_or_default(),
-            (None, Some(build)) => Platform::windows_amd64().build(build),
-            (Some(platform), Some(build)) => platform.build(build),
+            (platform, None) => Ok(platform.unwrap_or_default()),
+            (None, Some(build)) if cfg!(windows) => Ok(Platform::host().build(build)),
+            (None, Some(build)) => Ok(Platform::windows_amd64().build(build)),
+            (Some(platform), Some(build)) if platform.to_string().starts_with("windows/") => {
+                Ok(platform.build(build))
+            }
+            _ => Err("--windows-build needs a Windows platform"),
         }
     }
 }
@@ -172,16 +191,24 @@ fn parse_platform(text: &str) -> std::result::Result<Platform, String> {
     }
 }
 
+/// A folder from a variable. An empty one is as good as none, but not an empty
+/// option, where it is more likely that a script forgot something.
+fn folder_in(variable: &str) -> Option<PathBuf> {
+    let folder = std::env::var_os(variable);
+    folder.filter(|folder| !folder.is_empty()).map(Into::into)
+}
+
 #[derive(Args)]
 struct StoreArgs {
-    /// The folder of the store [default: the user's shared store]
-    #[arg(long, env = "DKREG_STORE", value_name = "FOLDER")]
+    /// The folder of the store [env: DKREG_STORE] [default: the user's shared
+    /// store]
+    #[arg(long, value_name = "FOLDER")]
     store: Option<PathBuf>,
 }
 
 impl StoreArgs {
     fn open(self) -> Result<ImageStore> {
-        match self.store {
+        match self.store.or_else(|| folder_in("DKREG_STORE")) {
             Some(folder) => ImageStore::open(folder),
             None => ImageStore::open_default(),
         }
@@ -191,15 +218,17 @@ impl StoreArgs {
 #[cfg(windows)]
 #[derive(Args)]
 struct LayersArgs {
-    /// The folder of the unpacked layers [default: `layers` in the store]
-    #[arg(long, env = "DKREG_LAYERS", value_name = "FOLDER")]
+    /// The folder of the unpacked layers [env: DKREG_LAYERS] [default: `layers`
+    /// in the store]
+    #[arg(long, value_name = "FOLDER")]
     layers: Option<PathBuf>,
 }
 
 #[cfg(windows)]
 impl LayersArgs {
     fn open(self, store: &ImageStore) -> Result<hcs_rs::layers::LayerStore> {
-        let folder = self.layers.unwrap_or_else(|| store.folder().join("layers"));
+        let folder = self.layers.or_else(|| folder_in("DKREG_LAYERS"));
+        let folder = folder.unwrap_or_else(|| store.folder().join("layers"));
         extract::open(&folder)
     }
 }
@@ -209,24 +238,21 @@ struct RegistryArgs {
     /// Use unencrypted HTTP, for a local registry
     #[arg(long)]
     plain_http: bool,
+    /// Let the registry send your password to this token service on another
+    /// host, such as https://gitlab.example.com
+    #[arg(long, value_name = "URL")]
+    token_service: Option<String>,
 }
 
 impl RegistryArgs {
     fn client(self, registry: &str) -> Result<Client> {
-        // Not options, because other users can see a command's arguments.
-        let variable = |name| std::env::var(name).ok().filter(|value| !value.is_empty());
-        let credentials = match (
-            variable("DKREG_TOKEN"),
-            variable("DKREG_USER"),
-            variable("DKREG_PASSWORD"),
-        ) {
-            (Some(token), ..) => Some(Credentials::token(token)),
-            (None, Some(user), Some(password)) => Some(Credentials::basic(user, password)),
-            _ => None,
-        };
         let mut builder = Client::builder();
-        if let Some(credentials) = credentials {
+        // Not options, because other users can see a command's arguments.
+        if let Some(credentials) = credentials(registry, |name| std::env::var_os(name))? {
             builder = builder.credentials(registry, credentials);
+        }
+        if let Some(service) = self.token_service {
+            builder = builder.token_service(registry, &service);
         }
         if self.plain_http {
             builder = builder.plain_http(registry);
@@ -235,24 +261,89 @@ impl RegistryArgs {
     }
 }
 
+/// An error of the command itself.
+fn other(message: String) -> Error {
+    Error::Io(std::io::Error::other(message))
+}
+
+/// Finds out how to sign in to a registry. Being anonymous by mistake is hard to
+/// notice, so it fails if the variables make no sense.
+fn credentials(
+    registry: &str,
+    variable: impl Fn(&str) -> Option<OsString>,
+) -> Result<Option<Credentials>> {
+    let variable = |name| {
+        let value = variable(name).filter(|value| !value.is_empty());
+        let value = value.map(OsString::into_string).transpose();
+        value.map_err(|_| other(format!("{name} is not valid Unicode")))
+    };
+    let token = variable("DKREG_TOKEN")?;
+    let (user, password) = (variable("DKREG_USER")?, variable("DKREG_PASSWORD")?);
+    let credentials = match (token, user, password) {
+        (None, None, None) => return Ok(None),
+        (Some(token), None, None) => Credentials::token(token),
+        (None, Some(user), Some(password)) => Credentials::basic(user, password),
+        (None, ..) => {
+            return Err(other(
+                "set both DKREG_USER and DKREG_PASSWORD, or neither".into(),
+            ));
+        }
+        (Some(_), ..) => {
+            return Err(other(
+                "set either DKREG_TOKEN, or DKREG_USER and DKREG_PASSWORD".into(),
+            ));
+        }
+    };
+    if let Some(only) = variable("DKREG_REGISTRY")? {
+        // Parsed as part of a name, which knows that Docker Hub has several. But
+        // a name like `harbor/a` is on Docker Hub, and `harbor` is not.
+        let same = |registry: &str| -> Result<String> {
+            let name: ImageRef = format!("{registry}/a").parse()?;
+            let is_host = registry.contains(['.', ':']) || registry == "localhost";
+            Ok(if is_host {
+                name.registry().to_owned()
+            } else {
+                registry.to_ascii_lowercase()
+            })
+        };
+        if same(only.as_str())? != same(registry)? {
+            return Ok(None);
+        }
+    }
+    Ok(Some(credentials))
+}
+
 fn main() -> ExitCode {
     match run(Cli::parse().command) {
         Ok(()) => ExitCode::SUCCESS,
         // The reader of our output, such as `head`, has seen enough.
         Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("error: {error}");
+            note(format_args!("error: {error}"));
+            if let Error::UntrustedTokenService { service, .. } = &error {
+                note(if service.starts_with("https://") {
+                    format_args!("  if you trust that server, add --token-service with its address")
+                } else {
+                    format_args!("  only an https:// server can be allowed")
+                });
+            }
             let mut source = std::error::Error::source(&error);
             while let Some(error) = source {
+                note(format_args!("  caused by: {error}"));
                 source = error.source();
-                // The message above ends with its direct source.
-                if let Some(error) = source {
-                    eprintln!("  caused by: {error}");
-                }
             }
             ExitCode::FAILURE
         }
     }
+}
+
+/// Explains a wrong combination of arguments, and ends the program.
+fn usage<T>(result: std::result::Result<T, &str>) -> T {
+    let refuse = |why| {
+        let mut command = Cli::command();
+        command.error(ErrorKind::ArgumentConflict, why).exit()
+    };
+    result.unwrap_or_else(refuse)
 }
 
 fn run(command: Command) -> Result<()> {
@@ -265,12 +356,13 @@ fn run(command: Command) -> Result<()> {
             store,
             registry,
         } => {
+            let platform = usage(platform.platform());
             let client = registry.client(image.registry())?;
             let store = store.open()?;
             let progress = Progress::new();
             let pulled = client
                 .pull(&image)
-                .platform(platform.platform())
+                .platform(platform)
                 .parallel(parallel)
                 .progress(|layer, state| progress.update(layer, state))
                 .to(&store);
@@ -285,7 +377,7 @@ fn run(command: Command) -> Result<()> {
             };
             print(format_args!(
                 "{image}\n{}\n{} in {layers}, in {}\n",
-                pulled.platform(),
+                clean(pulled.platform()),
                 human(pulled.size()?),
                 store.folder().display()
             ))
@@ -294,25 +386,35 @@ fn run(command: Command) -> Result<()> {
         Command::Extract {
             image,
             windows_build,
+            parallel,
+            offline,
             delete_downloads,
             json,
             layers,
             store,
             registry,
         } => {
-            let client = registry.client(image.registry())?;
             let platform = match windows_build {
                 Some(build) => Platform::host().build(build),
                 None => Platform::host(),
             };
             let store = store.open()?;
             let layers = layers.open(&store)?;
-            let extracted =
-                extract::extract(&client, &image, platform, &store, &layers, delete_downloads)?;
+            let claims = claims::Claims::to_extract(layers.root(), store.folder())?;
+            let image = if offline {
+                let found = store.find(&image, &platform)?;
+                let missing = || format!("{image} for {platform} in the store");
+                found.ok_or_else(|| Error::NotFound(missing()))?
+            } else {
+                let client = registry.client(image.registry())?;
+                let pull = client.pull(&image).platform(platform).parallel(parallel);
+                extract::pull(pull, &store, &layers)?
+            };
+            let extracted = extract::unpack(image, &layers, &claims, delete_downloads)?;
             if json {
                 print_json(&extracted.json()?)
             } else {
-                extracted.print()
+                print(format_args!("{}", extracted.text()))
             }
         }
         Command::Tags {
@@ -325,7 +427,13 @@ fn run(command: Command) -> Result<()> {
         }
         Command::Manifest { image, registry } => {
             let manifest = registry.client(image.registry())?.manifest(&image)?;
-            print(format_args!("{}\n", String::from_utf8_lossy(&manifest.raw)))
+            // Exactly these bytes have the image's digest.
+            let mut output = std::io::stdout();
+            output.write_all(&manifest.raw)?;
+            if output.is_terminal() {
+                output.write_all(b"\n")?;
+            }
+            Ok(output.flush()?)
         }
         Command::Catalog {
             registry,
@@ -333,7 +441,13 @@ fn run(command: Command) -> Result<()> {
             options,
         } => print_list(&options.client(&registry)?.catalog(&registry)?, json),
         Command::Images { json, store } => {
-            let images = store.open()?.images()?;
+            let store = store.open()?;
+            for image in store.damaged_images()? {
+                note(format_args!(
+                    "{image} is damaged; pull it again to repair it"
+                ));
+            }
+            let images = store.images()?;
             if json {
                 let images = images.iter().map(describe).collect::<Result<Vec<_>>>()?;
                 return print_json(&images.into());
@@ -342,7 +456,7 @@ fn run(command: Command) -> Result<()> {
                 print(format_args!(
                     "{}\n  {}, {}, used {}\n  {}\n",
                     image.name(),
-                    image.platform(),
+                    clean(image.platform()),
                     human(image.size()?),
                     ago(image.last_used()?),
                     image.digest()
@@ -352,22 +466,36 @@ fn run(command: Command) -> Result<()> {
         }
         Command::Rm { images, store } => {
             let store = store.open()?;
-            let mut missing = Vec::new();
-            for image in images {
-                if store.remove(&image)? {
-                    print(format_args!("removed {image}\n"))?;
-                } else {
-                    missing.push(image.to_string());
+            // Do all the work before printing, which can fail.
+            let (mut removed, mut missing) = (String::new(), Vec::new());
+            // Whether it is the same image to the store.
+            let same = |a: &ImageRef, b: &ImageRef| {
+                let tag = |image: &ImageRef| image.tag().map(str::to_owned);
+                (a.registry(), a.repository(), a.digest())
+                    == (b.registry(), b.repository(), b.digest())
+                    && (a.digest().is_some() || tag(a) == tag(b))
+            };
+            let mut failed: Result<()> = Ok(());
+            for (index, image) in images.iter().enumerate() {
+                if images[..index].iter().any(|other| same(other, image)) {
+                    continue;
+                }
+                match store.remove(image) {
+                    Ok(true) => removed += &format!("removed {image}\n"),
+                    Ok(false) => missing.push(image.to_string()),
+                    Err(error) => {
+                        failed = Err(error);
+                        break;
+                    }
                 }
             }
-            if missing.is_empty() {
-                Ok(())
-            } else {
-                Err(Error::NotFound(format!(
-                    "{} in the store",
-                    missing.join(", ")
-                )))
+            let printed = print(format_args!("{removed}"));
+            failed?;
+            if !missing.is_empty() {
+                let missing = missing.join(", ");
+                return Err(Error::NotFound(format!("{missing} in the store")));
             }
+            printed
         }
         Command::Prune {
             max_size,
@@ -379,17 +507,41 @@ fn run(command: Command) -> Result<()> {
         } => {
             let store = store.open()?;
             let pruned = store.prune_to(max_size.unwrap_or(u64::MAX))?;
+            // Do all the work before printing, which can fail.
+            let mut text = String::new();
             for image in &pruned.images {
-                print(format_args!(
-                    "removed {} ({})\n",
-                    image.name, image.platform
-                ))?;
+                text += &format!("removed {} ({})\n", image.name, clean(&image.platform));
             }
+            for path in &pruned.kept {
+                note(format_args!("could not delete {}", path.display()));
+            }
+            #[cfg_attr(not(windows), allow(unused_mut))]
+            let mut failures = pruned.kept.len();
+            #[cfg_attr(not(windows), allow(unused_mut))]
+            let mut failed: Result<()> = Ok(());
             #[cfg(windows)]
             if extracted {
-                extract::prune(&store, &layers.open(&store)?)?;
+                let prune = || {
+                    let layers = layers.open(&store)?;
+                    let claims = claims::Claims::to_prune(layers.root(), store.folder())?;
+                    extract::prune(&store, &layers, &claims)
+                };
+                match prune() {
+                    Ok((removed, kept)) => {
+                        text += &removed;
+                        failures += kept;
+                    }
+                    Err(error) => failed = Err(error),
+                }
             }
-            print(format_args!("freed {}\n", human(pruned.freed)))
+            let printed = print(format_args!("{text}freed {}\n", human(pruned.freed)));
+            failed?;
+            if failures > 0 {
+                return Err(other(format!(
+                    "{failures} files or layers could not be deleted"
+                )));
+            }
+            printed
         }
     }
 }
@@ -404,7 +556,15 @@ fn print_list(items: &[String], json: bool) -> Result<()> {
 }
 
 fn print_json(value: &serde_json::Value) -> Result<()> {
-    print(format_args!("{value:#}\n"))
+    // JSON allows some control characters that terminals react to.
+    let mut text = String::new();
+    for c in format!("{value:#}\n").chars() {
+        match c {
+            '\u{7f}'..='\u{9f}' => text += &format!("\\u{:04x}", u32::from(c)),
+            c => text.push(c),
+        }
+    }
+    print(format_args!("{text}"))
 }
 
 fn describe(image: &StoredImage) -> Result<serde_json::Value> {
@@ -416,7 +576,7 @@ fn describe(image: &StoredImage) -> Result<serde_json::Value> {
             "chainId": layer.chain_id(),
             "mediaType": layer.descriptor().media_type,
             "size": layer.descriptor().size,
-            "path": layer.is_stored()?.then(|| layer.path()),
+            "path": layer.is_stored()?.then(|| layer.path().to_string_lossy().into_owned()),
         }));
     }
     Ok(json!({
@@ -442,9 +602,11 @@ mod tests {
             platform: platform.map(|p| parse_platform(p).unwrap()),
             windows_build,
         };
-        let text = |args: PlatformArgs| args.platform().to_string();
+        let text = |args: PlatformArgs| args.platform().unwrap().to_string();
         assert_eq!(text(args(Some("linux/arm/v7"), None)), "linux/arm/v7");
-        assert_eq!(text(args(None, Some(1))), "windows/amd64 build 1");
+        let host = text(args(None, Some(1)));
+        assert!(host.starts_with("windows/") && host.ends_with(" build 1"));
+        assert!(args(Some("linux/amd64"), Some(1)).platform().is_err());
         assert_eq!(
             text(args(Some("windows/arm64"), Some(1))),
             "windows/arm64 build 1"
@@ -452,5 +614,35 @@ mod tests {
         for bad in ["", "linux", "linux/", "a/b/c/d"] {
             assert!(parse_platform(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn signing_in() {
+        let sign_in = |variables: &[(&str, &str)]| {
+            credentials("docker.io", |name| {
+                let found = variables.iter().find(|(n, _)| *n == name);
+                found.map(|(_, value)| value.into())
+            })
+        };
+        let token = ("DKREG_TOKEN", "t");
+        let (user, password) = (("DKREG_USER", "u"), ("DKREG_PASSWORD", "p"));
+        assert!(sign_in(&[]).unwrap().is_none());
+        assert!(sign_in(&[("DKREG_USER", "")]).unwrap().is_none());
+        for good in [&[token][..], &[user, password]] {
+            assert!(sign_in(good).unwrap().is_some());
+        }
+        for bad in [
+            &[user][..],
+            &[password],
+            &[token, user],
+            &[token, user, password],
+        ] {
+            assert!(sign_in(bad).is_err(), "{bad:?}");
+        }
+        let only = |registry| sign_in(&[token, ("DKREG_REGISTRY", registry)]);
+        assert!(only("index.docker.io").unwrap().is_some());
+        assert!(only("ghcr.io").unwrap().is_none());
+        assert!(only("https://ghcr.io").is_err());
+        assert!(only("harbor").unwrap().is_none());
     }
 }

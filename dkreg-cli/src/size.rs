@@ -6,12 +6,16 @@
 // except according to those terms.
 // THE SOURCE CODE IS AVAILABLE UNDER THE ABOVE CHOSEN LICENSE "AS IS", WITH NO WARRANTIES.
 
-/// Parses a size such as `500MB`, `1.5 GiB` or `1000`.
+/// Parses a size such as `500MB`, `1.5 GiB` or `0`. A number without a
+/// unit is refused, because most people who write `20` mean gigabytes.
 pub fn parse_size(text: &str) -> Result<u64, String> {
+    let text = text.trim();
     let split = text.find(|c: char| c.is_ascii_alphabetic());
     let (number, unit) = text.split_at(split.unwrap_or(text.len()));
     let unit: u64 = match unit.to_ascii_lowercase().as_str() {
-        "" | "b" => 1,
+        "" if number.trim() == "0" => 1,
+        "" => return Err("add a unit, such as 20GB".into()),
+        "b" => 1,
         "kb" => 1000,
         "mb" => 1000 * 1000,
         "gb" => 1000 * 1000 * 1000,
@@ -56,13 +60,14 @@ mod tests {
     fn sizes() {
         for (text, bytes) in [
             ("0", 0),
-            ("1000", 1000),
+            ("1000B", 1000),
+            (" 1 KB ", 1000),
             ("20GB", 20_000_000_000),
             ("1.5 gib", 1_610_612_736),
         ] {
             assert_eq!(parse_size(text), Ok(bytes), "{text}");
         }
-        for bad in ["", "GB", "-1GB", "20 apples", "NaN", "1GB2"] {
+        for bad in ["", "GB", "20", "-1GB", "20 apples", "NaN", "1GB2"] {
             assert!(parse_size(bad).is_err(), "{bad}");
         }
         for (bytes, text) in [

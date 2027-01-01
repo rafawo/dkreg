@@ -113,23 +113,24 @@ impl Platform {
     }
 
     /// Picks the best entry of an image index: the newest Windows version that
-    /// matches, and then the usual variant of the architecture. Entries that are
-    /// equally good count in their order.
+    /// matches, then the usual variant of the architecture, and then the newest
+    /// variant. Entries that are equally good count in their order.
     ///
     /// An index with a single entry may leave out its platform.
     pub fn select<'a>(&self, entries: &'a [Descriptor]) -> Result<&'a Descriptor> {
         let usual = known_variant(&self.architecture, None);
         let rank = |platform: &ImagePlatform| {
             let variant = self.variant.is_some() || platform.known_variant() == usual;
-            (windows_build(platform), variant)
+            let name = platform.known_variant().map(str::to_owned);
+            (windows_build(platform), variant, name)
         };
-        let mut best = None;
+        let mut best: Option<(&Descriptor, _)> = None;
         for entry in entries {
             let Some(platform) = entry.platform.as_ref().filter(|p| self.matches(p)) else {
                 continue;
             };
             let rank = rank(platform);
-            if best.is_none_or(|(_, other)| rank > other) {
+            if best.as_ref().is_none_or(|(_, other)| rank > *other) {
                 best = Some((entry, rank));
             }
         }
@@ -279,6 +280,15 @@ mod tests {
         assert_eq!(arm(None).unwrap(), "linux/arm/v7");
         assert_eq!(arm(Some("v5")).unwrap(), "linux/arm/v5");
         assert_eq!(arm(Some("v6")), None);
+        // The order doesn't matter, or a store would pick another one.
+        let (v5, v6) = (
+            entry("linux", "arm", Some("v5"), None),
+            entry("linux", "arm", Some("v6"), None),
+        );
+        for entries in [[v5.clone(), v6.clone()], [v6, v5]] {
+            let any = picked(Platform::new("linux", "arm"), &entries);
+            assert_eq!(any.unwrap(), "linux/arm/v6");
+        }
         let v8 = Platform::new("linux", "arm64").variant("v8");
         assert!(picked(v8, &entries).is_some());
     }

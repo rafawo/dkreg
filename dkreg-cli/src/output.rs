@@ -23,8 +23,19 @@ pub fn print(text: fmt::Arguments) -> dkreg::Result<()> {
     Ok(std::io::stdout().write_fmt(text)?)
 }
 
+/// Text from a registry or a file, without the characters that could change what
+/// the terminal shows.
+pub fn clean(text: impl fmt::Display) -> String {
+    let text = text.to_string();
+    text.replace(|c: char| c.is_control(), "?")
+}
+
 /// Tells the user what is going on, on standard error.
 pub fn note(text: fmt::Arguments) {
+    // Errors can have several lines, and names of files in an image.
+    let text = text.to_string();
+    let text: Vec<_> = text.lines().map(clean).collect();
+    let text = text.join("\n");
     // Nothing useful can be done if standard error is closed.
     let _ = writeln!(std::io::stderr(), "{text}");
 }
@@ -56,6 +67,8 @@ struct State {
     /// Downloaded and total bytes of each layer being downloaded.
     layers: HashMap<Digest, (u64, u64)>,
     drawn: Option<Instant>,
+    /// How many characters the line that updates itself has.
+    width: usize,
 }
 
 impl Progress {
@@ -70,44 +83,95 @@ impl Progress {
         let size = layer.descriptor().size;
         let mut state = self.lock();
         let message = match progress {
+            LayerProgress::Queued => {
+                state.layers.insert(layer.digest(), (0, size));
+                return;
+            }
             LayerProgress::Downloading(bytes) => {
                 state.layers.insert(layer.digest(), (bytes, size));
                 let due = |drawn: Instant| drawn.elapsed() > Duration::from_millis(100);
                 if self.terminal && state.drawn.is_none_or(due) {
                     state.drawn = Some(Instant::now());
-                    self.draw(&state);
+                    self.draw(&mut state);
                 }
                 return;
             }
-            LayerProgress::AlreadyStored => "already stored",
+            LayerProgress::AlreadyStored => {
+                // The line is only about downloads.
+                if let Some((0, _)) = state.layers.get(&layer.digest()) {
+                    state.layers.remove(&layer.digest());
+                }
+                "already stored"
+            }
+            LayerProgress::Waiting => "waiting for another download of it",
             LayerProgress::Done => "downloaded",
             _ => return,
         };
-        self.clear(&state);
+        self.clear(&mut state);
         let short = &layer.digest().hex()[..12];
         note(format_args!("{short} {} {message}", human(size)));
     }
 
     /// Removes the line that updates itself.
     pub fn finish(&self) {
-        self.clear(&self.lock());
+        self.clear(&mut self.lock());
     }
 
-    fn draw(&self, state: &State) {
-        let layers = state.layers.values();
-        let (done, total) = layers.fold((0, 0), |sum, layer| (sum.0 + layer.0, sum.1 + layer.1));
-        let percent = done * 100 / total.max(1);
-        let (done, total) = (human(done), human(total));
-        let _ = write!(std::io::stderr(), "\r\x1b[K{percent}% {done} of {total}");
+    fn draw(&self, state: &mut State) {
+        let line = summary(state.layers.values().copied());
+        // Spaces instead of an escape sequence, which older Windows consoles
+        // don't know.
+        let width = state.width;
+        let _ = write!(std::io::stderr(), "\r{line:width$}");
+        state.width = line.len();
     }
 
-    fn clear(&self, state: &State) {
-        if self.terminal && state.drawn.is_some() {
-            let _ = write!(std::io::stderr(), "\r\x1b[K");
+    fn clear(&self, state: &mut State) {
+        let width = std::mem::take(&mut state.width);
+        if width > 0 {
+            let _ = write!(std::io::stderr(), "\r{:width$}\r", "");
         }
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// How much of all layers is there. The sizes come from the registry, so they
+/// can be anything.
+fn summary(layers: impl Iterator<Item = (u64, u64)>) -> String {
+    let (done, total) = layers.fold((0u64, 0u64), |sum, layer| {
+        (sum.0.saturating_add(layer.0), sum.1.saturating_add(layer.1))
+    });
+    let percent = u128::from(done) * 100 / u128::from(total.max(1));
+    format!("{percent}% {} of {}", human(done), human(total))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn summaries() {
+        let text = |layers: &[(u64, u64)]| summary(layers.iter().copied());
+        assert_eq!(text(&[(500, 1000), (0, 1000)]), "25% 500 B of 2.00 KB");
+        assert_eq!(text(&[]), "0% 0 B of 0 B");
+        assert!(text(&[(u64::MAX, u64::MAX), (1, 1)]).starts_with("100% "));
+    }
+
+    #[test]
+    fn control_characters_are_replaced() {
+        assert_eq!(clean("a\u{1b}[2Jb\n"), "a?[2Jb?");
+    }
+
+    #[test]
+    fn times() {
+        let before = |seconds| ago(Some(SystemTime::now() - Duration::from_secs(seconds)));
+        assert_eq!(before(5), "just now");
+        assert_eq!(before(60), "1 minute ago");
+        assert_eq!(before(7300), "2 hours ago");
+        assert_eq!(before(90000), "1 day ago");
+        assert_eq!(ago(None), "at an unknown time");
     }
 }
