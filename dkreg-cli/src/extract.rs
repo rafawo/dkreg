@@ -20,7 +20,7 @@ use std::{
 };
 
 use dkreg::{Digest, Error, ImageStore, Layer, Pull, Result, StoredImage};
-use hcs_rs::layers::{LayerStore, StoredLayer, layer_id};
+use hcs_rs::layers::{LayerStore, StoredLayer, check_can_import, layer_id};
 use serde_json::json;
 use winerror_rs::HResult;
 
@@ -31,6 +31,7 @@ use crate::{
     size::human,
 };
 
+const ERROR_ACCESS_DENIED: u32 = 5;
 const ERROR_BUSY: u32 = 170;
 
 /// Turns an error from hcs-rs into one of ours, with what it was about.
@@ -50,8 +51,11 @@ pub struct Extracted {
     pub layers: Vec<StoredLayer>,
 }
 
-/// hcs-rs reads plain and gzipped tars.
-fn check_compression(layer: &Layer) -> Result<()> {
+/// Whether the layer can be unpacked, as far as that is known before it is
+/// downloaded.
+fn check(layer: &Layer) -> Result<()> {
+    check_can_import().map_err(failed("unpacking layers needs administrator rights"))?;
+    // hcs-rs reads plain and gzipped tars.
     let kind = &layer.descriptor().media_type;
     if kind.ends_with("zstd") {
         let layer = &layer.digest().hex()[..12];
@@ -74,7 +78,7 @@ pub fn pull(pull: Pull<'_>, images: &ImageStore, unpacked: &LayerStore) -> Resul
                 return true;
             }
             // Nothing is worth downloading if one layer can't be unpacked.
-            if let Err(error) = check_compression(layer) {
+            if let Err(error) = check(layer) {
                 let mut refused = refused.lock().unwrap_or_else(PoisonError::into_inner);
                 refused.get_or_insert(error);
                 refuse.store(true, Ordering::Relaxed);
@@ -109,7 +113,7 @@ pub fn unpack(
 ) -> Result<Extracted> {
     for layer in image.layers() {
         if let Ok(None) = unpacked.get(&layer.chain_id().to_string()) {
-            check_compression(&layer)?;
+            check(&layer)?;
         }
     }
     let mut layers: Vec<StoredLayer> = Vec::new();
@@ -206,6 +210,9 @@ pub fn prune(
         .flat_map(|image| image.layers().map(|layer| layer.chain_id()))
         .collect();
 
+    let leftovers = unpacked.leftovers();
+    let leftovers = leftovers.map_err(failed("looking for unfinished layers"))?;
+
     let (mut text, mut failures) = (String::new(), 0);
     let mut unused = Vec::new();
     for chain_id in claims.list()? {
@@ -224,12 +231,18 @@ pub fn prune(
             Ok(Some(layer)) if claims.ours(&chain_id)? => unused.push((chain_id, layer)),
             // Another program unpacked it after we gave up or deleted ours.
             Ok(Some(_)) => claims.release(&chain_id)?,
-            Ok(None) if claims.has_files(&chain_id)? => {
-                failures += 1;
-                note(format_args!(
-                    "kept what is left of layer {chain_id}, which was not unpacked or deleted \
-                     completely; `dkreg extract` of its image replaces it"
-                ));
+            // Unpacking or deleting it was interrupted.
+            Ok(None) if leftovers.contains(&chain_id.to_string()) => {
+                match unpacked.remove_leftovers(&chain_id.to_string()) {
+                    Ok(()) => {
+                        claims.release(&chain_id)?;
+                        text += &format!("removed what was left of layer {chain_id}\n");
+                    }
+                    Err(error) => {
+                        failures += 1;
+                        note(format_args!("kept the rest of layer {chain_id}: {error:#}"));
+                    }
+                }
             }
             // Unpacking it failed, or another program deleted it.
             Ok(None) => claims.release(&chain_id)?,
@@ -256,6 +269,10 @@ pub fn prune(
             Err(error) => {
                 failures += 1;
                 note(format_args!("kept {path}: {error:#}"));
+                // A container or VM uses it, and it is complete.
+                if error.code() == HResult::from_win32(ERROR_ACCESS_DENIED) {
+                    continue;
+                }
                 // It may be half deleted, and then nothing protects the layers
                 // below it any more.
                 break;

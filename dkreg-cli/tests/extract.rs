@@ -125,7 +125,7 @@ fn extracts_an_image_once() {
 
 #[test]
 #[ignore = "downloads an image and needs administrator rights"]
-fn prune_leaves_what_it_cannot_judge() {
+fn prune_removes_leftovers_but_no_layers_of_others() {
     let image = "mcr.microsoft.com/windows/nanoserver:ltsc2022";
     let folder = tempfile::tempdir().unwrap();
     let store = folder.path();
@@ -139,12 +139,11 @@ fn prune_leaves_what_it_cannot_judge() {
     // As if deleting or unpacking it was interrupted.
     std::fs::remove_file(&description).unwrap();
     run(store, &["rm", image]);
-    for _ in 0..2 {
-        let output = dkreg(store, &["prune", "--extracted"]);
-        let error = String::from_utf8_lossy(&output.stderr);
-        assert_eq!(output.status.code(), Some(1), "{error}");
-        assert!(error.contains("kept what is left"), "{error}");
-    }
+    let (text, _) = run(store, &["prune", "--extracted"]);
+    assert!(text.contains("removed what was left"), "{text}");
+    assert_eq!(folders(store), [""; 0]);
+    let (text, _) = run(store, &["prune", "--extracted"]);
+    assert!(!text.contains("removed"), "{text}");
     run(store, &["extract", image]);
 
     // As if another program deleted it and unpacked it again.
