@@ -121,12 +121,6 @@ impl Claims {
         }
     }
 
-    /// Whether an unpacked layer or a part of one is there.
-    pub fn has_files(&self, chain_id: &Digest) -> Result<bool> {
-        let folder = self.folder.with_file_name(chain_id.hex());
-        at(&folder, folder.try_exists())
-    }
-
     /// The layers this store has a claim on.
     pub fn list(&self) -> Result<Vec<Digest>> {
         let mut layers = Vec::new();
@@ -247,9 +241,6 @@ mod tests {
         let claims = Claims::to_extract(folder.path(), folder.path()).unwrap();
         let layer = Digest::of(b"1");
         let description = folder.path().join(format!("{}.json", layer.hex()));
-        assert!(!claims.has_files(&layer).unwrap());
-        fs::create_dir(folder.path().join(layer.hex())).unwrap();
-        assert!(claims.has_files(&layer).unwrap());
         // We wanted to unpack it, but failed, and then the other one did it.
         claims.claim(&layer, false).unwrap();
         fs::write(&description, "").unwrap();
