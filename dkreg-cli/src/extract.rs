@@ -8,22 +8,30 @@
 
 //! Unpacks Windows layers through hcs-rs.
 
-use std::{collections::HashSet, io, path::Path};
+use std::{
+    collections::HashSet,
+    path::Path,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
-use dkreg::{Client, Error, ImageRef, ImageStore, Platform, Result, StoredImage};
+use dkreg::{Digest, Error, ImageStore, Layer, Pull, Result, StoredImage};
 use hcs_rs::layers::{LayerStore, StoredLayer, layer_id};
 use serde_json::json;
+use winerror_rs::HResult;
 
 use crate::{
-    describe,
-    output::{Progress, note, print},
+    claims::Claims,
+    describe, other,
+    output::{Progress, clean, note},
     size::human,
 };
+
+const ERROR_BUSY: u32 = 170;
 
 /// Turns an error from hcs-rs into one of ours, with what it was about.
 fn failed(what: &str) -> impl Fn(winerror_rs::Error) -> Error {
     // The alternate form has the details, such as which file it was.
-    move |error| Error::Io(io::Error::other(format!("{what}: {error:#}")))
+    move |error| other(format!("{what}: {error:#}"))
 }
 
 pub fn open(folder: &Path) -> Result<LayerStore> {
@@ -37,32 +45,55 @@ pub struct Extracted {
     pub layers: Vec<StoredLayer>,
 }
 
-/// Downloads and unpacks the layers of an image that are not unpacked yet.
-pub fn extract(
-    client: &Client,
-    name: &ImageRef,
-    platform: Platform,
-    images: &ImageStore,
-    unpacked: &LayerStore,
-    delete_downloads: bool,
-) -> Result<Extracted> {
-    let progress = Progress::new();
-    let image = client
-        .pull(name)
-        .platform(platform)
-        // An error here shows up again when the layer is unpacked.
-        .skip_layers(|layer| matches!(unpacked.get(&layer.chain_id().to_string()), Ok(Some(_))))
+/// hcs-rs reads plain and gzipped tars.
+fn check_compression(layer: &Layer) -> Result<()> {
+    let kind = &layer.descriptor().media_type;
+    if kind.ends_with("zstd") {
+        let layer = &layer.digest().hex()[..12];
+        return Err(other(format!(
+            "layer {layer} is compressed with zstd, which can't be unpacked"
+        )));
+    }
+    Ok(())
+}
+
+/// Downloads the layers of an image that are not unpacked yet.
+pub fn pull(pull: Pull<'_>, images: &ImageStore, unpacked: &LayerStore) -> Result<StoredImage> {
+    let (progress, unsupported) = (Progress::new(), AtomicBool::new(false));
+    let image = pull
+        .skip_layers(|layer| {
+            // Nothing is worth downloading if one layer can't be unpacked.
+            if check_compression(layer).is_err() {
+                unsupported.store(true, Ordering::Relaxed);
+            }
+            // An error here shows up again when the layer is unpacked.
+            unsupported.load(Ordering::Relaxed)
+                || matches!(unpacked.get(&layer.chain_id().to_string()), Ok(Some(_)))
+        })
         .progress(|layer, state| progress.update(layer, state))
         .to(images);
     progress.finish();
-    let image = image?;
+    image
+}
 
+/// Unpacks the layers that are not unpacked yet.
+pub fn unpack(
+    image: StoredImage,
+    unpacked: &LayerStore,
+    claims: &Claims,
+    delete_downloads: bool,
+) -> Result<Extracted> {
+    image
+        .layers()
+        .try_for_each(|layer| check_compression(&layer))?;
     let mut layers: Vec<StoredLayer> = Vec::new();
     for layer in image.layers() {
         let short = &layer.digest().hex()[..12];
         let what = format!("unpacking layer {short}");
-        let chain_id = layer.chain_id().to_string();
-        let done = match unpacked.get(&chain_id).map_err(failed(&what))? {
+        let chain_id = layer.chain_id();
+        let found = unpacked.get(&chain_id.to_string()).map_err(failed(&what))?;
+        claims.claim(&chain_id, found.is_some())?;
+        let done = match found {
             Some(done) => {
                 note(format_args!("{short} already unpacked"));
                 done
@@ -71,29 +102,41 @@ pub fn extract(
                 let archive = layer.open()?;
                 let size = human(layer.descriptor().size);
                 note(format_args!("{short} {size} unpacking"));
-                unpacked
-                    .import(&layer.diff_id().to_string(), layers.last(), archive)
-                    .map_err(failed(&what))?
+                let diff_id = layer.diff_id().to_string();
+                match unpacked.import(&diff_id, layers.last(), archive) {
+                    Ok(done) => done,
+                    Err(error) => {
+                        // This deletes it, so that it doesn't fail forever.
+                        if let Err(Error::DigestMismatch { .. }) = layer.verify() {
+                            return Err(other(format!(
+                                "the download of layer {short} was damaged and is deleted now; \
+                                 run the command again"
+                            )));
+                        }
+                        return Err(failed(&what)(error));
+                    }
+                }
             }
         };
-        if delete_downloads {
+        layers.push(done);
+    }
+    // Only now, because an image can have the same layer twice.
+    if delete_downloads {
+        for layer in image.layers() {
             layer.delete_download()?;
         }
-        layers.push(done);
     }
     Ok(Extracted { image, layers })
 }
 
 impl Extracted {
-    pub fn print(&self) -> Result<()> {
-        print(format_args!(
-            "{}\n{}\n",
-            self.image.name(),
-            self.image.platform()
-        ))?;
-        self.layers
-            .iter()
-            .try_for_each(|layer| print(format_args!("{}\n", layer.path().display())))
+    pub fn text(&self) -> String {
+        let (name, platform) = (self.image.name(), clean(self.image.platform()));
+        let mut text = format!("{name}\n{platform}\n");
+        for layer in &self.layers {
+            text += &format!("{}\n", layer.path().display());
+        }
+        text
     }
 
     /// Like `describe`, with the folder and HCS ID of each layer.
@@ -102,30 +145,70 @@ impl Extracted {
         for (index, layer) in self.layers.iter().enumerate() {
             let folder = layer.path();
             let id = layer_id(&folder).map_err(failed("identifying a layer"))?;
-            image["layers"][index]["folder"] = json!(folder);
+            image["layers"][index]["folder"] = json!(folder.to_string_lossy());
             image["layers"][index]["id"] = json!(id.to_string());
         }
         Ok(image)
     }
 }
 
-/// Deletes the unpacked layers that no image in the store uses.
-pub fn prune(images: &ImageStore, unpacked: &LayerStore) -> Result<()> {
-    let what = "deleting unpacked layers";
+/// Deletes the unpacked layers that no image in the store uses, if `dkreg`
+/// unpacked them and no other store uses them. Returns what to tell the user,
+/// and how many layers could not be deleted.
+pub fn prune(
+    images: &ImageStore,
+    unpacked: &LayerStore,
+    claims: &Claims,
+) -> Result<(String, usize)> {
+    let damaged = images.damaged_images()?;
+    if let Some(image) = damaged.first() {
+        return Err(other(format!(
+            "{image} is damaged, so it is unknown which unpacked layers it uses; \
+             pull it again, or remove it with `dkreg rm`"
+        )));
+    }
     let images = images.images()?;
-    let used: HashSet<String> = images
+    let used: HashSet<Digest> = images
         .iter()
-        .flat_map(|image| image.layers().map(|layer| layer.chain_id().to_string()))
+        .flat_map(|image| image.layers().map(|layer| layer.chain_id()))
         .collect();
-    let mut left = unpacked.list().map_err(failed(what))?;
-    // A layer can only go after the layers on top of it, which have more
-    // layers below them.
-    left.sort_by_key(|layer| std::cmp::Reverse(layer.paths().len()));
-    for layer in left {
-        if !used.contains(layer.chain_id()) {
-            unpacked.remove(&layer).map_err(failed(what))?;
-            print(format_args!("removed {}\n", layer.path().display()))?;
+
+    let (mut text, mut failures) = (String::new(), 0);
+    let mut unused = Vec::new();
+    for chain_id in claims.list()? {
+        if used.contains(&chain_id) {
+            continue;
+        }
+        match unpacked.get(&chain_id.to_string()) {
+            _ if claims.shared(&chain_id)? => claims.release(&chain_id)?,
+            Ok(Some(layer)) => unused.push((chain_id, layer)),
+            // Unpacking it failed, or another program deleted it.
+            Ok(None) => claims.release(&chain_id)?,
+            Err(error) => {
+                failures += 1;
+                note(format_args!("kept layer {chain_id}: {error:#}"));
+            }
         }
     }
-    Ok(())
+    // A layer can only go after the layers on top of it, which have more layers
+    // below them.
+    unused.sort_by_key(|(_, layer)| std::cmp::Reverse(layer.paths().len()));
+    for (chain_id, layer) in unused {
+        let path = layer.path();
+        let path = path.display();
+        match unpacked.remove(&layer) {
+            Ok(()) => {
+                claims.release(&chain_id)?;
+                text += &format!("removed {path}\n");
+            }
+            Err(error) if error.code() == HResult::from_win32(ERROR_BUSY) => {
+                note(format_args!("kept {path}: another layer is on top of it"));
+            }
+            Err(error) => {
+                failures += 1;
+                note(format_args!("kept {path}: {error:#}"));
+            }
+        }
+    }
+    Ok((text, failures))
 }

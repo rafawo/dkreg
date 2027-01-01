@@ -23,7 +23,7 @@ for layer in image.layers() { // base layer first
 }
 ```
 
-The [`dkreg` command](dkreg-cli/README.md) does the same from a terminal: `cargo install dkreg-cli`.
+The [`dkreg` command](https://github.com/rafawo/dkreg/blob/main/dkreg-cli/README.md) does the same from a terminal: `cargo install dkreg-cli`.
 
 ## API
 

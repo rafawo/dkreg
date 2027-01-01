@@ -499,9 +499,11 @@ impl ImageStore {
                 .annotations
                 .insert(INDEX_DIGEST.into(), digest.clone());
         }
-        self.touch(&digest)?;
 
+        // Also keeps `prune` from deleting the time of use of an image that is
+        // not listed yet.
         let _lock = self.lock_index(true)?;
+        self.touch(&digest)?;
         if self.read_small(&digest)?.is_none() {
             self.replace(&self.blob_path(&digest), raw)?;
         }

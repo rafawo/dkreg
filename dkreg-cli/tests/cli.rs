@@ -34,6 +34,7 @@ impl Setup {
         command
             .args(args.replace("REG", &self.fake.address).split(' '))
             .env("DKREG_STORE", self.store.path())
+            .env_remove("DKREG_REGISTRY")
             .env_remove("DKREG_USER")
             .env_remove("DKREG_PASSWORD")
             .env_remove("DKREG_TOKEN");
@@ -110,7 +111,8 @@ fn reads_the_registry() {
     let json: serde_json::Value = serde_json::from_str(&json).unwrap();
     assert_eq!(json, serde_json::json!(["1", "2", "3"]));
     let manifest = s.run("manifest --plain-http REG/a:1");
-    assert!(dkreg::Manifest::parse(manifest.as_bytes()).is_ok());
+    let sent = s.fake.state.lock().unwrap().manifests["1"].clone();
+    assert_eq!(manifest.as_bytes(), sent);
 }
 
 #[test]
@@ -147,4 +149,82 @@ fn explains_what_went_wrong() {
     assert_eq!(output.status.code(), Some(2));
     let text = String::from_utf8(output.stderr).unwrap();
     assert!(text.contains("leave out the http"), "{text}");
+}
+
+#[test]
+fn does_the_work_even_if_nobody_reads_the_output() {
+    let s = Setup::new();
+    s.fake.add_image(Some("2"), "10.0.26100.1", &[b"base"]);
+    let without_reader = |args: &str| {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let output = s.command(args).stdout(writer).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+    };
+    s.run(PULL);
+    s.run(&PULL.replace("a:1", "a:2"));
+    without_reader("rm REG/a:1 REG/a:2");
+    assert_eq!(s.run("images"), "");
+    without_reader("prune");
+    assert!(s.run("prune").contains("freed 0 B"));
+}
+
+#[test]
+fn removes_an_image_that_is_named_twice() {
+    let s = Setup::new();
+    s.run(PULL);
+    assert_eq!(s.run("rm REG/a:1 REG/a:1").matches("removed").count(), 1);
+}
+
+#[test]
+fn refuses_arguments_that_make_no_sense() {
+    let s = Setup::new();
+    for args in [
+        "pull --platform linux/amd64 --windows-build 1 a.b/c",
+        "prune --max-size 20",
+        "pull a.b/c d",
+    ] {
+        let output = s.command(args).output().unwrap();
+        assert_eq!(output.status.code(), Some(2), "{args}: {output:?}");
+    }
+    let mut command = s.command(PULL);
+    let output = command.env("DKREG_USER", "user").output().unwrap();
+    assert!(error(output).contains("DKREG_PASSWORD"));
+}
+
+#[test]
+fn says_how_to_allow_a_token_service() {
+    let s = Setup::new();
+    {
+        let mut state = s.fake.state.lock().unwrap();
+        state.token = Some("abc".into());
+        state.realm = Some("https://127.0.0.1:1/token".into());
+    }
+    let run = |args: &str| {
+        let mut command = s.command(args);
+        let command = command.env("DKREG_USER", "u").env("DKREG_PASSWORD", "p");
+        error(command.output().unwrap())
+    };
+    let text = run("tags --plain-http REG/a");
+    assert!(
+        text.contains("https://127.0.0.1:1") && text.contains("--token-service"),
+        "{text}"
+    );
+    let text = run("tags --plain-http --token-service https://127.0.0.1:1 REG/a");
+    assert!(text.contains("network error"), "{text}");
+}
+
+#[test]
+fn an_empty_variable_is_as_good_as_none() {
+    let s = Setup::new();
+    let mut command = s.command("images");
+    let output = command
+        .env("DKREG_STORE", "")
+        .env("HOME", s.store.path())
+        .env("LOCALAPPDATA", s.store.path())
+        .env_remove("XDG_DATA_HOME")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(std::fs::read_dir(s.store.path()).unwrap().count() > 0);
 }

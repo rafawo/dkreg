@@ -48,6 +48,8 @@ fn folders(store: &Path) -> Vec<String> {
         .map(|entry| entry.unwrap())
         .filter(|entry| entry.file_type().unwrap().is_dir())
         .map(|entry| entry.file_name().into_string().unwrap())
+        // Notes on who uses which layer.
+        .filter(|name| name != "dkreg")
         .collect()
 }
 
@@ -90,8 +92,29 @@ fn extracts_an_image_once() {
         layers.last().unwrap()["folder"].as_str().unwrap()
     )));
 
+    let (offline, _) = run(store, &["extract", "--offline", image]);
+    assert_eq!(offline, text);
+
+    // Another image store with the same folder of layers.
+    let other = tempfile::tempdir().unwrap();
+    let shared = store.join("layers");
+    let shared = ["--layers", shared.to_str().unwrap()];
+    let args = [&["extract", image], &shared[..]].concat();
+    let (text, _) = run(other.path(), &args);
+    assert!(
+        text.ends_with(&offline[offline.find('\n').unwrap()..]),
+        "{text}"
+    );
+
     run(store, &["prune", "--extracted"]);
     assert_eq!(folders(store).len(), layers.len());
+    run(other.path(), &["rm", image]);
+    let args = [&["prune", "--extracted"], &shared[..]].concat();
+    let (text, _) = run(other.path(), &args);
+    assert!(
+        !text.contains("removed"),
+        "the first store uses them: {text}"
+    );
     run(store, &["rm", image]);
     run(store, &["prune"]);
     assert_eq!(folders(store).len(), layers.len());
@@ -101,6 +124,7 @@ fn extracts_an_image_once() {
 }
 
 #[test]
+#[ignore = "needs administrator rights"]
 fn a_layer_that_is_not_a_tar_leaves_nothing_behind() {
     let fake = fake::Fake::start();
     fake.add_image(Some("1"), "10.0.17763.1", &[b"not a tar"]);
